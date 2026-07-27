@@ -103,6 +103,7 @@ def _resolve_weighted_initial_partition(
         nx.from_numpy_array(weights), initial_partition
     )
 
+
 N_THREADS = max(1, int(os.getenv("THREADS", os.cpu_count() or 1)))
 set_num_threads(N_THREADS)
 
@@ -420,7 +421,9 @@ def _enforce_target_K_exact_wSBM(
     while len(part) < K_target and it < max_iters:
         it += 1
         prev_B = len(part)
-        part = _split_largest_community_with_leiden_wSBM(part, G, A, random_state, verbose)
+        part = _split_largest_community_with_leiden_wSBM(
+            part, G, A, random_state, verbose
+        )
         B_new = len(part)
         if B_new <= prev_B:
             # No effective split, cannot approach K_target further
@@ -691,7 +694,9 @@ def iterative_leiden_wSBM(
         if do_macro_merge:
             nxt = macro_merge_partition(nxt, qf)
         if target_K is not None:
-            nxt = _enforce_target_K_exact_wSBM(nxt, G, A, target_K, random_state, verbose)
+            nxt = _enforce_target_K_exact_wSBM(
+                nxt, G, A, target_K, random_state, verbose
+            )
         flat_next = nxt.flatten()
 
         if flat_next == flat:
@@ -1011,7 +1016,9 @@ def iterative_leiden_wdcSBM(
         if do_macro_merge:
             part_next = macro_merge_partition(part_next, qf)
         if target_K is not None:
-            part_next = _enforce_target_K_exact_wSBM(part_next, G, A, target_K, random_state, verbose)
+            part_next = _enforce_target_K_exact_wSBM(
+                part_next, G, A, target_K, random_state, verbose
+            )
         flat_next = part_next.flatten()
 
         if flat_next == flat:

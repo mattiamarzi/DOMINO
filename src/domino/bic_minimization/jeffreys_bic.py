@@ -44,8 +44,10 @@ def _jeffreys_sbm_from_stats(
     n_blocks = block_sizes.size
     log_volumes = _log_positive_volumes(block_sizes)
     log_likelihood = _sbm_loglik_from_stats(edge_counts, block_sizes)
-    return -2.0 * log_likelihood + log_volumes + n_blocks * (n_blocks + 1) / 2.0 * math.log(
-        math.pi / 2.0
+    return (
+        -2.0 * log_likelihood
+        + log_volumes
+        + n_blocks * (n_blocks + 1) / 2.0 * math.log(math.pi / 2.0)
     )
 
 

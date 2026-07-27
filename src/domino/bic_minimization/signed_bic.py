@@ -85,6 +85,7 @@ def _resolve_signed_initial_partition(
     union_graph = nx.from_numpy_array(((Apos > 0) | (Aneg > 0)).astype(int))
     return _resolve_modularity_initial_partition(union_graph, initial_partition)
 
+
 # -----------------------------------------------------------------------------
 # Thread control for numba (kept compatible with the original pattern)
 # -----------------------------------------------------------------------------
@@ -442,7 +443,9 @@ def _enforce_target_K_exact_sSBM(
     while len(part) < K_target and it < max_iters:
         it += 1
         prev_B = len(part)
-        part = _split_largest_community_with_leiden_sSBM(part, G, Ap, An, random_state, verbose)
+        part = _split_largest_community_with_leiden_sSBM(
+            part, G, Ap, An, random_state, verbose
+        )
         B_new = len(part)
         if B_new <= prev_B:
             # No effective split, cannot get closer to K_target
@@ -717,9 +720,7 @@ def iterative_leiden_sSBM(
             str(target_K),
         )
 
-    initial_partition = _resolve_signed_initial_partition(
-        Apos, Aneg, initial_partition
-    )
+    initial_partition = _resolve_signed_initial_partition(Apos, Aneg, initial_partition)
     qf = Signed_SBM_BIC_Quality(Apos, Aneg)
 
     init_flat = None
@@ -737,7 +738,9 @@ def iterative_leiden_sSBM(
     if do_macro_merge:
         part = macro_merge_partition(part, qf)
     if target_K is not None:
-        part = _enforce_target_K_exact_sSBM(part, G, Apos, Aneg, target_K, random_state, verbose)
+        part = _enforce_target_K_exact_sSBM(
+            part, G, Apos, Aneg, target_K, random_state, verbose
+        )
     flat = part.flatten()
 
     if init_flat is not None and flat == init_flat:
@@ -768,7 +771,9 @@ def iterative_leiden_sSBM(
         if do_macro_merge:
             nxt = macro_merge_partition(nxt, qf)
         if target_K is not None:
-            nxt = _enforce_target_K_exact_sSBM(nxt, G, Apos, Aneg, target_K, random_state, verbose)
+            nxt = _enforce_target_K_exact_sSBM(
+                nxt, G, Apos, Aneg, target_K, random_state, verbose
+            )
         flat_next = nxt.flatten()
 
         if flat_next == flat:
@@ -1198,9 +1203,7 @@ def iterative_leiden_sdcSBM(
             fix_x_scm,
         )
 
-    initial_partition = _resolve_signed_initial_partition(
-        Apos, Aneg, initial_partition
-    )
+    initial_partition = _resolve_signed_initial_partition(Apos, Aneg, initial_partition)
 
     # 0) Bootstrap x^+, x^− from SCM
     k_plus = Apos.sum(axis=1)
@@ -1237,7 +1240,9 @@ def iterative_leiden_sdcSBM(
     if do_macro_merge:
         part = macro_merge_partition(part, qf)
     if target_K is not None:
-        part = _enforce_target_K_exact_sSBM(part, G, Apos, Aneg, target_K, random_state, verbose)
+        part = _enforce_target_K_exact_sSBM(
+            part, G, Apos, Aneg, target_K, random_state, verbose
+        )
     flat = part.flatten()
 
     # EARLY STOP when initializer unchanged
@@ -1337,7 +1342,9 @@ def iterative_leiden_sdcSBM(
         if do_macro_merge:
             part_next = macro_merge_partition(part_next, qf)
         if target_K is not None:
-            part_next = _enforce_target_K_exact_sSBM(part_next, G, Apos, Aneg, target_K, random_state, verbose)
+            part_next = _enforce_target_K_exact_sSBM(
+                part_next, G, Apos, Aneg, target_K, random_state, verbose
+            )
         flat_next = part_next.flatten()
 
         if flat_next == flat:

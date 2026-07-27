@@ -42,9 +42,7 @@ from .conftest import sbm_binary
 
 def _assert_cached_delta_matches_recomputation(quality) -> None:
     instance = sbm_binary(n=12, block_sizes=(6, 6), seed=812)
-    partition = Partition.from_partition(
-        instance.G, [set(range(6)), set(range(6, 12))]
-    )
+    partition = Partition.from_partition(instance.G, [set(range(6)), set(range(6, 12))])
     quality.prepare(instance.G, partition)
     for node, target in ((0, partition._blocks[1]), (1, set())):
         expected = quality(copy(partition).move_node(node, target)) - quality(partition)

@@ -105,9 +105,7 @@ class BinarySBMInformationQuality:
         self._pending_scores[_move_key(part, node, target)] = candidate
         return candidate - self._current_score
 
-    def apply_move(
-        self, part: Partition, node: int, target: Collection[int]
-    ) -> None:
+    def apply_move(self, part: Partition, node: int, target: Collection[int]) -> None:
         key = _move_key(part, node, target)
         candidate = self._pending_scores.get(key)
         if self._current_labels is None:
@@ -146,9 +144,7 @@ class BinaryDCInformationQuality:
 
     def _reset_cache(self, part: Partition) -> None:
         self._current_labels = _part2array_flattened(part, self.adj.shape[0])
-        self._current_score = -self.score(
-            self.adj, self.xs, self._current_labels, None
-        )
+        self._current_score = -self.score(self.adj, self.xs, self._current_labels, None)
         self._active_partition = part
         self._pending_scores.clear()
 
@@ -167,9 +163,7 @@ class BinaryDCInformationQuality:
         self._pending_scores[_move_key(part, node, target)] = candidate
         return candidate - self._current_score
 
-    def apply_move(
-        self, part: Partition, node: int, target: Collection[int]
-    ) -> None:
+    def apply_move(self, part: Partition, node: int, target: Collection[int]) -> None:
         key = _move_key(part, node, target)
         candidate = self._pending_scores.get(key)
         if self._current_labels is None:
