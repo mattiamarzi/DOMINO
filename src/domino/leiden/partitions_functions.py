@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Collection, Iterable, Iterator, Set
-from copy import deepcopy
 from typing import Callable, Dict, Generic, Optional, TypeVar, Union, cast
 
 import networkx as nx
@@ -47,7 +46,8 @@ class GraphKeys:
     """
     Standardized keys for storing metadata on graphs and nodes:
       - WEIGHT: edge or node weight attribute
-      - NODES: in aggregated graph, holds set of original nodes
+      - NODES: in an aggregated graph, holds the immediate parent nodes
+      - ORIGINAL_NODES: holds the represented nodes of the base graph
       - PARENT_GRAPH / PARENT_PARTITION: backrefs for aggregate graphs
 
     Using interned/private-like names avoids clashes with user attributes
@@ -56,6 +56,7 @@ class GraphKeys:
 
     WEIGHT = "__da_ll_w__"
     NODES = "__da_ll_n__"
+    ORIGINAL_NODES = "__da_ll_on__"
     PARENT_GRAPH = "__da_ll_ppg__"
     PARENT_PARTITION = "__da_ll_pp__"
 
@@ -180,14 +181,14 @@ class Partition(Generic[T_co]):
         """
         Shallow copy: copies internal sets and lookups.
 
-        Note that sets are duplicated (deepcopied) to avoid aliasing, but the
-        graph reference is shared (as intended for a lightweight view).
+        The membership sets are copied independently to avoid aliasing, while
+        the graph reference and node objects remain shared.
         """
         cls = self.__class__
         new = cls.__new__(cls)
         new.G = self.G
         new.total_edge_weight = self.total_edge_weight
-        new._blocks = deepcopy(self._blocks)
+        new._blocks = [block.copy() for block in self._blocks]
         new._node2block = self._node2block.copy()
         new._block_degree_sums = self._block_degree_sums.copy()
         new._weight_key = self._weight_key
@@ -300,7 +301,7 @@ class Partition(Generic[T_co]):
     def aggregate_graph(self) -> nx.Graph:
         """
         Build the coarse-grained graph of communities:
-        - Each community becomes one node (with GraphKeys.NODES set of original members).
+        - Each community becomes one node with immediate and base memberships.
         - Edge weights are sum of inter-community weights.
 
         Determinism note:
@@ -311,10 +312,26 @@ class Partition(Generic[T_co]):
         H = nx.Graph(
             **{GraphKeys.PARENT_GRAPH: self.G, GraphKeys.PARENT_PARTITION: self}
         )
-        # add supernodes
+        # Store base-node memberships once per aggregation so repeated quality
+        # evaluations do not need to traverse the full aggregation hierarchy.
         for idx, C in enumerate(self._blocks):
             w = sum(self.G.nodes[v].get(self._weight_key, 1) for v in C)
-            H.add_node(idx, **{GraphKeys.WEIGHT: w, GraphKeys.NODES: frozenset(C)})
+            if GraphKeys.PARENT_GRAPH in self.G.graph:
+                original_nodes = frozenset(
+                    original
+                    for v in C
+                    for original in self.G.nodes[v][GraphKeys.ORIGINAL_NODES]
+                )
+            else:
+                original_nodes = frozenset(C)
+            H.add_node(
+                idx,
+                **{
+                    GraphKeys.WEIGHT: w,
+                    GraphKeys.NODES: frozenset(C),
+                    GraphKeys.ORIGINAL_NODES: original_nodes,
+                },
+            )
         # add weighted edges
         for u, v, w in self.G.edges(data=self._weight_key, default=1):
             cu, cv = self._node2block[u], self._node2block[v]

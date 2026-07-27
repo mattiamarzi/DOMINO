@@ -47,6 +47,8 @@ from ..utils.constants import (
     TOL_SIGNED_SCM,  # default residual tolerance for SCM (e.g., 1e-9)
 )
 
+_DCSBM_PARALLEL_MIN_NODES = 768
+
 # ---------------------------------------------------------------------------
 # WARNING SUPPRESSION
 # ---------------------------------------------------------------------------
@@ -377,6 +379,55 @@ def _residuals_signed_dcSBM_log(
     return res
 
 
+@njit(cache=True, fastmath=True)
+def _residuals_signed_dcSBM_serial(
+    u: np.ndarray,
+    k_plus: np.ndarray,
+    k_minus: np.ndarray,
+    c: np.ndarray,
+    Lp_obs: np.ndarray,
+    Ln_obs: np.ndarray,
+    block_pairs: np.ndarray,
+    idx_map: np.ndarray,
+) -> np.ndarray:
+    """Evaluate signed-dcSBM residuals without parallel scheduling overhead."""
+    n_nodes = k_plus.size
+    n_pairs = block_pairs.shape[0]
+    xp = np.exp(u[:n_nodes])
+    xm = np.exp(u[n_nodes : 2 * n_nodes])
+    cp = np.exp(u[2 * n_nodes : 2 * n_nodes + n_pairs])
+    cm = np.exp(u[2 * n_nodes + n_pairs :])
+
+    degree_plus = np.zeros(n_nodes)
+    degree_minus = np.zeros(n_nodes)
+    block_plus = np.zeros(n_pairs)
+    block_minus = np.zeros(n_pairs)
+    for i in range(n_nodes):
+        for j in range(i + 1, n_nodes):
+            pair = idx_map[c[i], c[j]]
+            z_plus = xp[i] * xp[j] * cp[pair]
+            z_minus = xm[i] * xm[j] * cm[pair]
+            denominator = 1.0 + z_plus + z_minus
+            p_plus = z_plus / denominator
+            p_minus = z_minus / denominator
+            degree_plus[i] += p_plus
+            degree_plus[j] += p_plus
+            degree_minus[i] += p_minus
+            degree_minus[j] += p_minus
+            block_plus[pair] += p_plus
+            block_minus[pair] += p_minus
+
+    residual = np.empty(2 * n_nodes + 2 * n_pairs)
+    for i in range(n_nodes):
+        residual[i] = degree_plus[i] - k_plus[i]
+        residual[n_nodes + i] = degree_minus[i] - k_minus[i]
+    for pair in range(n_pairs):
+        r, s = block_pairs[pair]
+        residual[2 * n_nodes + pair] = block_plus[pair] - Lp_obs[r, s]
+        residual[2 * n_nodes + n_pairs + pair] = block_minus[pair] - Ln_obs[r, s]
+    return residual
+
+
 def solve_signed_dcSBM_iterative(
     k_plus: np.ndarray,
     k_minus: np.ndarray,
@@ -436,8 +487,14 @@ def solve_signed_dcSBM_iterative(
 
     block_pairs, idx_map = _make_block_struct(c)
 
+    residual_kernel = (
+        _residuals_signed_dcSBM_serial
+        if get_num_threads() == 1 or k_plus.size < _DCSBM_PARALLEL_MIN_NODES
+        else _residuals_signed_dcSBM_log
+    )
+
     def f_res(z: np.ndarray) -> np.ndarray:
-        return _residuals_signed_dcSBM_log(
+        return residual_kernel(
             z, k_plus, k_minus, c, Lp_obs, Ln_obs, block_pairs, idx_map
         )
 

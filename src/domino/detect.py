@@ -402,10 +402,8 @@ def detect_communities(
     mode: str = "binary",
     Aneg: Optional[np.ndarray] = None,
     degree_corrected: bool = False,
-    initial_partition: Any = None,
-    theta: float = 0.0,
-    gamma: float = 0.0,
-    max_outer: int = 5,
+    initial_partition: Any = "modularity",
+    max_outer: int = 1,
     do_macro_merge: bool = False,
     target_K: Optional[int] = None,
     fix_x: Optional[bool] = None,
@@ -426,9 +424,8 @@ def detect_communities(
     degree_corrected : bool
         If True, run degree/strength-corrected variants (dc*).
     initial_partition : Any
-        None, a supported string key, or a partition-like object.
-    theta, gamma : float
-        Leiden refinement knobs forwarded to the underlying engine.
+        Defaults to ``"modularity"``. Pass ``None`` or ``"none"`` to start
+        from singleton communities, or provide a partition-like object.
     max_outer : int
         Maximum number of outer loops for alternating partition updates and
         model parameter updates (dc* pipelines).
@@ -475,8 +472,6 @@ def detect_communities(
                 G,
                 Abin,
                 initial_partition=init,
-                theta=theta,
-                gamma=gamma,
                 max_outer=max_outer,
                 do_macro_merge=do_macro_merge,
                 target_K=target_K,
@@ -487,8 +482,6 @@ def detect_communities(
             G,
             Abin,
             initial_partition=init,
-            theta=theta,
-            gamma=gamma,
             max_outer=max_outer,
             do_macro_merge=do_macro_merge,
             target_K=target_K,
@@ -519,8 +512,6 @@ def detect_communities(
                 Apos,
                 Aneg_eff,
                 initial_partition=init,
-                theta=theta,
-                gamma=gamma,
                 max_outer=max_outer,
                 do_macro_merge=do_macro_merge,
                 target_K=target_K,
@@ -532,8 +523,6 @@ def detect_communities(
             Apos,
             Aneg_eff,
             initial_partition=init,
-            theta=theta,
-            gamma=gamma,
             max_outer=max_outer,
             do_macro_merge=do_macro_merge,
             target_K=target_K,
@@ -555,8 +544,6 @@ def detect_communities(
                 G,
                 W,
                 initial_partition=init,
-                theta=theta,
-                gamma=gamma,
                 max_outer=max_outer,
                 do_macro_merge=do_macro_merge,
                 target_K=target_K,
@@ -567,8 +554,6 @@ def detect_communities(
             G,
             W,
             initial_partition=init,
-            theta=theta,
-            gamma=gamma,
             max_outer=max_outer,
             do_macro_merge=do_macro_merge,
             target_K=target_K,
@@ -615,10 +600,8 @@ def detect(
     mode: str = "binary",
     Aneg: Optional[np.ndarray] = None,
     degree_corrected: bool = False,
-    initial_partition: Any = None,
-    theta: float = 0.0,
-    gamma: float = 0.0,
-    max_outer: int = 5,
+    initial_partition: Any = "modularity",
+    max_outer: int = 1,
     do_macro_merge: bool = False,
     target_K: Optional[int] = None,
     fix_x: Optional[bool] = None,
@@ -649,8 +632,6 @@ def detect(
         Aneg=Aneg,
         degree_corrected=degree_corrected,
         initial_partition=initial_partition,
-        theta=theta,
-        gamma=gamma,
         max_outer=max_outer,
         do_macro_merge=do_macro_merge,
         target_K=target_K,

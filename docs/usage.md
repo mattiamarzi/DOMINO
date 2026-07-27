@@ -19,6 +19,10 @@ DOMINO exposes two user-facing functions:
 
 Most users should call `detect`.
 
+By default, all model families start Leiden from the greedy-modularity
+partition. Pass `initial_partition=None` to start from singleton communities,
+or provide an explicit partition-like warm start.
+
 ## Inputs
 
 ### Graph `G`
@@ -47,9 +51,7 @@ res = detect(
     A,
     mode="binary",
     degree_corrected=False,
-    max_outer=3,
-    theta=0.0,
-    gamma=0.0,
+    max_outer=1,
 )
 part = res["partition"]
 bic = res["bic"]
@@ -59,8 +61,7 @@ bic = res["bic"]
 
 - `mode`: `"binary"`, `"signed"`, `"weighted"`.
 - `degree_corrected`: toggles dc variants of the models.
-- `max_outer`: maximum number of outer iterations of the alternating scheme.
-- `theta`, `gamma`: Leiden resolution parameters, set to `0.0` in most BIC runs.
+- `max_outer`: maximum number of outer iterations of the alternating scheme; the recommended default is `1`.
 - `target_K`: if provided, attempts to select a partition with exactly `K`
   blocks.
 - `viz`, `report`: booleans or dictionaries enabling optional post-processing.
@@ -73,6 +74,35 @@ bic = res["bic"]
 
 Depending on flags, it may include additional fields produced by the optional
 post-processing routine.
+
+## Binary alternative criteria
+
+Conjugate-prior, Jeffreys-prior, and pointwise-Fisher criteria are exposed as
+direct binary pipelines under `domino.bic_minimization`:
+
+```python
+from domino.bic_minimization import (
+    iterative_leiden_conjugate_SBM,
+    iterative_leiden_conjugate_dcSBM,
+)
+
+part_sbm, score_sbm = iterative_leiden_conjugate_SBM(G, A, max_outer=1)
+part_dc, score_dc = iterative_leiden_conjugate_dcSBM(
+    G,
+    A,
+    max_outer=1,
+)
+```
+
+Both scores are minus twice the corresponding log marginal likelihood, so
+lower is better for a fixed criterion. Absolute
+scores should not be compared across different criteria. The dcSBM block
+affinities receive independent $\Gamma(1,1)$ priors, i.e., unit shape and rate.
+The node fitnesses remain fixed at their UBCM values.
+
+IBIC is available for reproducing the manuscript comparison, but it
+overestimates the number of communities on the G10 benchmark and is not
+recommended for detection. Prefer plain BIC or the conjugate-prior criterion.
 
 ## Signed input patterns
 

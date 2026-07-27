@@ -26,6 +26,7 @@ import logging
 import math
 import os
 import random
+from collections.abc import Collection
 from copy import copy
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -52,6 +53,19 @@ from ..utils.constants import (
     TOL_DCSBM,  # default tol for dcSBM root-finding
 )
 from ..utils.repro import configure_logging
+from ._quality_utils import (
+    _block_stats_after_move,
+    _is_noop_move,
+    _labels_after_move,
+    _move_key,
+    _moved_rows,
+    _part2array_flattened,
+    _part2dict,
+    _resolve_modularity_initial_partition,
+)
+from ._quality_utils import (
+    _block_totals as _binary_block_edge_counts,
+)
 
 # -----------------------------------------------------------------------------
 # Module-level logger
@@ -63,25 +77,6 @@ logger = logging.getLogger("domino.bic.binary")
 # -----------------------------------------------------------------------------
 N_THREADS = max(1, int(os.getenv("THREADS", os.cpu_count() or 1)))
 set_num_threads(N_THREADS)
-
-# =============================================================================
-# Helper: Partition → dict
-# =============================================================================
-
-
-def _part2dict(part: Partition) -> Dict[int, int]:
-    """
-    Convert a Partition into a mapping from node index to community index.
-
-    The community indices follow the iteration order of the blocks in the
-    given Partition instance.
-    """
-    mapping: Dict[int, int] = {}
-    for cid, block in enumerate(part):
-        for v in block:
-            mapping[int(v)] = cid
-    return mapping
-
 
 # =============================================================================
 # Target-K enforcement: BIC-guided merging (SBM) and optional splitting
@@ -275,8 +270,6 @@ def _split_largest_community_with_leiden(
     G: nx.Graph,
     A: np.ndarray,
     *,
-    theta: float = 0.3,
-    gamma: float = 0.0,
     random_state: Optional[Union[int, np.random.Generator, random.Random]] = None,
     verbose: int | bool = False,
 ) -> Partition:
@@ -314,8 +307,6 @@ def _split_largest_community_with_leiden(
         G_sub,
         qf_sub,
         initial=None,
-        theta=theta,
-        gamma=gamma,
         random_state=random_state,
         verbose=verbose,
     )
@@ -352,8 +343,6 @@ def _enforce_target_K_exact(
     A: np.ndarray,
     K_target: int,
     *,
-    theta: float = 0.3,
-    gamma: float = 0.0,
     random_state: Optional[Union[int, np.random.Generator, random.Random]] = None,
     max_iters: int = 50,
     verbose: int | bool = False,
@@ -394,8 +383,6 @@ def _enforce_target_K_exact(
             part,
             G,
             A,
-            theta=theta,
-            gamma=gamma,
             random_state=random_state,
             verbose=verbose,
         )
@@ -448,6 +435,13 @@ def _sbm_loglik(adj: np.ndarray, comm: np.ndarray, com_sizes: np.ndarray) -> flo
                 if ci != cj:
                     L[cj, ci] += 1
 
+    return _sbm_loglik_from_stats(L, com_sizes)
+
+
+@njit(cache=True, fastmath=True)
+def _sbm_loglik_from_stats(L: np.ndarray, com_sizes: np.ndarray) -> float:
+    """Compute the SBM log-likelihood from block sizes and edge counts."""
+    B = com_sizes.size
     logL = 0.0
     for r in range(B):
         nr = com_sizes[r]
@@ -466,6 +460,25 @@ def _sbm_loglik(adj: np.ndarray, comm: np.ndarray, com_sizes: np.ndarray) -> flo
     return logL
 
 
+def _bic_sbm_from_labels(adj: np.ndarray, comm: np.ndarray) -> float:
+    """Compute the vanilla-SBM BIC from compact block labels."""
+    B = int(comm.max()) + 1
+    com_sizes = np.bincount(comm, minlength=B)
+    edge_counts = _binary_block_edge_counts(adj, comm, B)
+    return _bic_sbm_from_stats(adj.shape[0], edge_counts, com_sizes)
+
+
+def _bic_sbm_from_stats(
+    n_nodes: int, edge_counts: np.ndarray, com_sizes: np.ndarray
+) -> float:
+    """Compute the vanilla-SBM BIC from its sufficient statistics."""
+    B = com_sizes.size
+    logL = _sbm_loglik_from_stats(edge_counts, com_sizes)
+    num_params = B * (B + 1) // 2
+    V = n_nodes * (n_nodes - 1) / 2
+    return num_params * math.log(V) - 2 * logL
+
+
 def _bic_sbm(adj: np.ndarray, comm_dict: Dict[int, int]) -> float:
     """
     Compute the BIC for the vanilla SBM:
@@ -481,14 +494,7 @@ def _bic_sbm(adj: np.ndarray, comm_dict: Dict[int, int]) -> float:
     comm = np.empty(N, dtype=np.int64)
     for i in range(N):
         comm[i] = comm_dict[i]
-    B = comm.max() + 1
-
-    com_sizes = np.bincount(comm, minlength=B)
-    logL = _sbm_loglik(adj, comm, com_sizes)
-
-    num_params = B * (B + 1) // 2
-    V = N * (N - 1) / 2
-    return num_params * math.log(V) - 2 * logL
+    return _bic_sbm_from_labels(adj, comm)
 
 
 class SBM_BIC_Quality:
@@ -510,45 +516,117 @@ class SBM_BIC_Quality:
             self.node_index = None
         else:
             self.node_index = np.asarray(node_index, dtype=int)
-
-    def _comm_dict_from_partition(self, part: Partition) -> Dict[int, int]:
-        """
-        Build a dictionary mapping adjacency indices (0..N−1) to community
-        labels, taking into account the possible presence of a custom
-        node_index for subgraphs.
-        """
-        raw = _part2dict(part.flatten())  # keys are node labels of the graph
-        if self.node_index is None:
-            # Full graph: adjacency index i corresponds directly to node i
-            return raw
-
-        # Subgraph: adjacency index k corresponds to node self.node_index[k]
-        mapping: Dict[int, int] = {}
-        for k, node in enumerate(self.node_index):
-            mapping[k] = raw[int(node)]
-        return mapping
+        self._current_score: Optional[float] = None
+        self._current_labels: Optional[np.ndarray] = None
+        self._current_edge_counts: Optional[np.ndarray] = None
+        self._current_sizes: Optional[np.ndarray] = None
+        self._active_partition: Optional[Partition] = None
+        self._pending_scores: Dict[Tuple[int, int], float] = {}
+        self._node_positions = (
+            None
+            if self.node_index is None
+            else {int(node): row for row, node in enumerate(self.node_index)}
+        )
 
     def __call__(self, part: Partition) -> float:
-        comm_dict = self._comm_dict_from_partition(part)
-        return -_bic_sbm(self.adj, comm_dict)
+        labels = _part2array_flattened(part, self.adj.shape[0], self.node_index)
+        return -_bic_sbm_from_labels(self.adj, labels)
 
-    def delta(self, part: Partition, v: int, target: int) -> float:
+    def _reset_cache(self, part: Partition) -> None:
+        """Synchronize cached labels and score with a Partition object."""
+        self._current_labels = _part2array_flattened(
+            part, self.adj.shape[0], self.node_index
+        )
+        n_blocks = int(self._current_labels.max()) + 1
+        self._current_edge_counts = _binary_block_edge_counts(
+            self.adj, self._current_labels, n_blocks
+        )
+        self._current_sizes = np.bincount(self._current_labels, minlength=n_blocks)
+        self._current_score = -_bic_sbm_from_stats(
+            self.adj.shape[0], self._current_edge_counts, self._current_sizes
+        )
+        self._active_partition = part
+        self._pending_scores.clear()
+
+    def _candidate_state(
+        self, part: Partition, node: int, target: Collection[int]
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return flat labels and sufficient statistics after a candidate move."""
+        assert self._current_labels is not None
+        assert self._current_edge_counts is not None
+        assert self._current_sizes is not None
+        source_block = int(part._node2block[node])
+        target_block = (
+            int(part._node2block[next(iter(target))]) if target else len(part)
+        )
+        moved_rows = _moved_rows(part, node, self._node_positions)
+        labels = _labels_after_move(
+            part, self._current_labels, node, target, self._node_positions
+        )
+        edge_counts, sizes = _block_stats_after_move(
+            self.adj,
+            self._current_labels,
+            self._current_edge_counts,
+            self._current_sizes,
+            moved_rows,
+            source_block,
+            target_block,
+        )
+        return labels, edge_counts, sizes
+
+    def prepare(self, _G: nx.Graph, part: Partition) -> None:
+        """Cache the score shared by all candidate moves from a partition."""
+        self._reset_cache(part)
+
+    def delta(self, part: Partition, v: int, target: Collection[int]) -> float:
         """
-        Differential quality used by some Leiden implementations.
-        This version recomputes the full quality as a robust default.
+        Evaluate a candidate while reusing the current partition score and labels.
         """
-        old = self.__call__(part)
-        new = copy(part).move_node(v, target)
-        return self.__call__(new) - old
+        if _is_noop_move(part, v, target):
+            return 0.0
+        if (
+            self._active_partition is not part
+            or self._current_score is None
+            or self._current_labels is None
+            or self._current_edge_counts is None
+            or self._current_sizes is None
+        ):
+            self._reset_cache(part)
+        old = self._current_score
+        _, edge_counts, sizes = self._candidate_state(part, v, target)
+        new_score = -_bic_sbm_from_stats(self.adj.shape[0], edge_counts, sizes)
+        self._pending_scores[_move_key(part, v, target)] = new_score
+        return new_score - old
+
+    def apply_move(self, part: Partition, v: int, target: Collection[int]) -> None:
+        """Advance the cached score after an accepted Leiden move."""
+        key = _move_key(part, v, target)
+        new_score = self._pending_scores.get(key)
+        if (
+            self._current_labels is None
+            or self._current_edge_counts is None
+            or self._current_sizes is None
+        ):
+            self._reset_cache(part)
+        (
+            self._current_labels,
+            self._current_edge_counts,
+            self._current_sizes,
+        ) = self._candidate_state(part, v, target)
+        if new_score is None:
+            new_score = -_bic_sbm_from_stats(
+                self.adj.shape[0], self._current_edge_counts, self._current_sizes
+            )
+        self._current_score = new_score
+        self._active_partition = part
+        self._pending_scores.clear()
 
 
 def leiden_sbm(
     G: nx.Graph,
     adj: np.ndarray,
     *,
-    initial=None,
-    theta: float = 0.3,
-    gamma: float = 0.0,
+    initial="modularity",
     random_state: Optional[Union[int, np.random.Generator, random.Random]] = None,
     verbose: int | bool = False,
 ) -> Partition:
@@ -561,10 +639,9 @@ def leiden_sbm(
         The underlying graph.
     adj : ndarray of shape (N, N)
         Binary adjacency matrix aligned with node indices 0..N−1.
-    initial : Partition-like, optional
-        Optional initial partition for warm-start.
-    theta, gamma : float
-        Standard Leiden refinement parameters.
+    initial : Partition-like or {"modularity", None}, optional
+        Initial partition. Defaults to greedy modularity; pass None for
+        singleton initialization.
     random_state : int or RNG, optional
         Random seed or generator for reproducible shuffles.
     verbose : bool or int
@@ -572,24 +649,19 @@ def leiden_sbm(
     """
     if verbose:
         configure_logging(verbose=bool(verbose))
-        logger.info(
-            "Leiden (SBM): starting a pass (theta=%.3f, gamma=%.3f)", theta, gamma
-        )
+        logger.info("Leiden (SBM): starting a pass")
 
+    initial = _resolve_modularity_initial_partition(G, initial)
     qf = SBM_BIC_Quality(adj)
-    return LeidenEngine.run(
-        G, qf, initial, theta, gamma, random_state=random_state, verbose=verbose
-    )
+    return LeidenEngine.run(G, qf, initial, random_state=random_state, verbose=verbose)
 
 
 def iterative_leiden_SBM(
     G: nx.Graph,
     A: np.ndarray,
     *,
-    initial_partition=None,
-    theta: float = 0.3,
-    gamma: float = 0.0,
-    max_outer: int = 10,
+    initial_partition="modularity",
+    max_outer: int = 1,
     do_macro_merge: bool = False,
     target_K: Optional[int] = None,
     random_state: Optional[Union[int, np.random.Generator, random.Random]] = None,
@@ -614,6 +686,7 @@ def iterative_leiden_SBM(
             str(target_K),
         )
 
+    initial_partition = _resolve_modularity_initial_partition(G, initial_partition)
     qf = SBM_BIC_Quality(A)
 
     init_flat = None
@@ -625,8 +698,6 @@ def iterative_leiden_SBM(
         G,
         A,
         initial=initial_partition,
-        theta=theta,
-        gamma=gamma,
         random_state=random_state,
         verbose=verbose,
     )
@@ -639,8 +710,6 @@ def iterative_leiden_SBM(
             G,
             A,
             target_K,
-            theta=theta,
-            gamma=gamma,
             random_state=random_state,
             verbose=verbose,
         )
@@ -650,7 +719,6 @@ def iterative_leiden_SBM(
     # Early stop if initial partition is unchanged
     if init_flat is not None and flat == init_flat:
         bic0 = _bic_sbm(A, _part2dict(flat))
-        print("[SBM] Early stop: partition unchanged after first pass.")
         if verbose:
             logger.info(
                 "[SBM] Early stop: partition unchanged after first pass (BIC=%.2f).",
@@ -664,7 +732,6 @@ def iterative_leiden_SBM(
     # Outer loop
     for it in range(1, max_outer + 1):
         msg = f"[SBM] iter {it}: BIC={best_bic:.2f}, communities={len(flat)}"
-        print(msg)
         if verbose:
             logger.info(msg)
 
@@ -672,8 +739,6 @@ def iterative_leiden_SBM(
             G,
             A,
             initial=flat,
-            theta=theta,
-            gamma=gamma,
             random_state=random_state,
             verbose=verbose,
         )
@@ -687,8 +752,6 @@ def iterative_leiden_SBM(
                 G,
                 A,
                 target_K,
-                theta=theta,
-                gamma=gamma,
                 random_state=random_state,
                 verbose=verbose,
             )
@@ -696,7 +759,6 @@ def iterative_leiden_SBM(
         flat_next = nxt.flatten()
 
         if flat_next == flat:
-            print("[SBM] Converged (stable partition).")
             if verbose:
                 logger.info("[SBM] Converged (stable partition).")
             break
@@ -817,7 +879,7 @@ def _chi_newton_slice(
 
 
 @njit(cache=True, parallel=True, fastmath=True)
-def _solve_all_chi(
+def _solve_all_chi_parallel(
     xs_sorted: np.ndarray, starts: np.ndarray, L: np.ndarray
 ) -> np.ndarray:
     """
@@ -835,6 +897,33 @@ def _solve_all_chi(
     return chi
 
 
+@njit(cache=True, fastmath=True)
+def _solve_all_chi_serial(
+    xs_sorted: np.ndarray, starts: np.ndarray, L: np.ndarray
+) -> np.ndarray:
+    """Solve all block affinities without parallel scheduling overhead."""
+    n_blocks = starts.size - 1
+    chi = np.zeros((n_blocks, n_blocks))
+    for r in range(n_blocks):
+        a0, a1 = starts[r], starts[r + 1]
+        for s in range(r, n_blocks):
+            b0, b1 = starts[s], starts[s + 1]
+            value = _chi_newton_slice(xs_sorted, a0, a1, b0, b1, L[r, s], r == s, 1.0)
+            chi[r, s] = chi[s, r] = value
+    return chi
+
+
+def _solve_all_chi(
+    xs_sorted: np.ndarray, starts: np.ndarray, L: np.ndarray
+) -> np.ndarray:
+    """Select the faster affinity solver for the current block structure."""
+    n_nodes = xs_sorted.size
+    n_blocks = starts.size - 1
+    if n_nodes <= 128 or n_blocks < 16 or 4 * n_blocks >= n_nodes:
+        return _solve_all_chi_serial(xs_sorted, starts, L)
+    return _solve_all_chi_parallel(xs_sorted, starts, L)
+
+
 def _chi_from_partition_and_x(
     A: np.ndarray, c: np.ndarray, xs_fixed: np.ndarray
 ) -> np.ndarray:
@@ -846,6 +935,27 @@ def _chi_from_partition_and_x(
     xs_sorted, starts = _group_by_comm(xs_fixed, c)
     chi = _solve_all_chi(xs_sorted, starts, L_obs)
     return chi
+
+
+def _bic_dcSBM_from_labels(
+    adj: np.ndarray,
+    xs: np.ndarray,
+    comm: np.ndarray,
+    chi: Optional[np.ndarray] = None,
+) -> float:
+    """Compute the degree-corrected-SBM BIC from compact block labels."""
+    N = adj.shape[0]
+    B = int(comm.max()) + 1
+
+    L = _binary_block_edge_counts(adj, comm, B)
+    if chi is None:
+        xs_sorted, starts = _group_by_comm(xs, comm)
+        chi = _solve_all_chi(xs_sorted, starts, L)
+
+    logL = _dc_loglik(adj, xs, comm, chi)
+    kappa = N + (B * (B + 1)) // 2
+    V = N * (N - 1) / 2
+    return kappa * math.log(V) - 2.0 * logL
 
 
 def _bic_dcSBM(
@@ -867,25 +977,7 @@ def _bic_dcSBM(
     """
     N = adj.shape[0]
     comm = np.fromiter((comm_dict[i] for i in range(N)), dtype=np.int64)
-    B = comm.max() + 1
-
-    # Observed edges per block pair
-    L = np.zeros((B, B), dtype=np.int64)
-    for i in range(N):
-        for j in range(i + 1, N):
-            if adj[i, j]:
-                L[comm[i], comm[j]] += 1
-    L += L.T
-    np.fill_diagonal(L, np.diag(L) // 2)
-
-    if chi is None:
-        xs_sorted, starts = _group_by_comm(xs, comm)
-        chi = _solve_all_chi(xs_sorted, starts, L)
-
-    logL = _dc_loglik(adj, xs, comm, chi)
-    kappa = N + (B * (B + 1)) // 2
-    V = N * (N - 1) / 2
-    return kappa * math.log(V) - 2.0 * logL
+    return _bic_dcSBM_from_labels(adj, xs, comm, chi)
 
 
 class DC_BIC_Quality:
@@ -896,18 +988,59 @@ class DC_BIC_Quality:
     def __init__(self, adj: np.ndarray, xs: np.ndarray):
         self.adj = adj
         self.xs = xs
+        self._current_score: Optional[float] = None
+        self._current_labels: Optional[np.ndarray] = None
+        self._active_partition: Optional[Partition] = None
+        self._pending_scores: Dict[Tuple[int, int], float] = {}
 
     def __call__(self, part: Partition) -> float:
-        return -_bic_dcSBM(self.adj, self.xs, _part2dict(part.flatten()))
+        labels = _part2array_flattened(part, self.adj.shape[0])
+        return -_bic_dcSBM_from_labels(self.adj, self.xs, labels)
 
-    def delta(self, part: Partition, v: int, target: int) -> float:
+    def _reset_cache(self, part: Partition) -> None:
+        """Synchronize cached labels and score with a Partition object."""
+        self._current_labels = _part2array_flattened(part, self.adj.shape[0])
+        self._current_score = -_bic_dcSBM_from_labels(
+            self.adj, self.xs, self._current_labels
+        )
+        self._active_partition = part
+        self._pending_scores.clear()
+
+    def prepare(self, _G: nx.Graph, part: Partition) -> None:
+        """Cache the score shared by all candidate moves from a partition."""
+        self._reset_cache(part)
+
+    def delta(self, part: Partition, v: int, target: Collection[int]) -> float:
         """
-        Differential quality used by some Leiden implementations.
-        This version recomputes the full quality as a robust default.
+        Evaluate a candidate while reusing the current partition score and labels.
         """
-        old = self.__call__(part)
-        new = copy(part).move_node(v, target)
-        return self.__call__(new) - old
+        if _is_noop_move(part, v, target):
+            return 0.0
+        if (
+            self._active_partition is not part
+            or self._current_score is None
+            or self._current_labels is None
+        ):
+            self._reset_cache(part)
+        old = self._current_score
+        labels = _labels_after_move(part, self._current_labels, v, target)
+        new_score = -_bic_dcSBM_from_labels(self.adj, self.xs, labels)
+        self._pending_scores[_move_key(part, v, target)] = new_score
+        return new_score - old
+
+    def apply_move(self, part: Partition, v: int, target: Collection[int]) -> None:
+        """Advance the cached score after an accepted Leiden move."""
+        key = _move_key(part, v, target)
+        new_score = self._pending_scores.get(key)
+        if self._current_labels is None:
+            self._reset_cache(part)
+        assert self._current_labels is not None
+        self._current_labels = _labels_after_move(part, self._current_labels, v, target)
+        if new_score is None:
+            new_score = -_bic_dcSBM_from_labels(self.adj, self.xs, self._current_labels)
+        self._current_score = new_score
+        self._active_partition = part
+        self._pending_scores.clear()
 
 
 def leiden_dcSBM(
@@ -915,9 +1048,7 @@ def leiden_dcSBM(
     adj: np.ndarray,
     xs: np.ndarray,
     *,
-    initial=None,
-    theta: float = 0.3,
-    gamma: float = 0.0,
+    initial="modularity",
     random_state: Optional[Union[int, np.random.Generator, random.Random]] = None,
     verbose: int | bool = False,
 ) -> Partition:
@@ -932,10 +1063,9 @@ def leiden_dcSBM(
         Binary adjacency matrix aligned with node indices 0..N−1.
     xs : ndarray
         Node parameters x_i of the dcSBM.
-    initial : Partition-like, optional
-        Optional initial partition for warm-start.
-    theta, gamma : float
-        Standard Leiden refinement parameters.
+    initial : Partition-like or {"modularity", None}, optional
+        Initial partition. Defaults to greedy modularity; pass None for
+        singleton initialization.
     random_state : int or RNG, optional
         Random seed or generator for reproducible shuffles.
     verbose : bool or int
@@ -943,16 +1073,13 @@ def leiden_dcSBM(
     """
     if verbose:
         configure_logging(verbose=bool(verbose))
-        logger.info(
-            "Leiden (dcSBM): starting a pass (theta=%.3f, gamma=%.3f)", theta, gamma
-        )
+        logger.info("Leiden (dcSBM): starting a pass")
 
+    initial = _resolve_modularity_initial_partition(G, initial)
     return LeidenEngine.run(
         G,
         DC_BIC_Quality(adj, xs),
         initial,
-        theta,
-        gamma,
         random_state=random_state,
         verbose=verbose,
     )
@@ -966,37 +1093,15 @@ def _build_L_obs(A: np.ndarray, c: np.ndarray) -> np.ndarray:
     entries are mirrored in (r,s) and (s,r). Within-community edges are
     counted once on the diagonal.
     """
-    R = int(c.max()) + 1
-    L_obs = np.zeros((R, R), dtype=int)
-
-    iu, ju = np.triu_indices_from(A, k=1)
-    w = A[iu, ju]
-    nz = w != 0
-    iu, ju, w = iu[nz], ju[nz], w[nz]
-    ci = c[iu]
-    cj = c[ju]
-
-    same = ci == cj
-    diff = ~same
-
-    if np.any(same):
-        np.add.at(L_obs, (ci[same], cj[same]), w[same])
-
-    if np.any(diff):
-        np.add.at(L_obs, (ci[diff], cj[diff]), w[diff])
-        np.add.at(L_obs, (cj[diff], ci[diff]), w[diff])
-
-    return L_obs
+    return _binary_block_edge_counts(A, c, int(c.max()) + 1)
 
 
 def iterative_leiden_dcSBM(
     G: nx.Graph,
     A: np.ndarray,
     *,
-    initial_partition=None,
-    theta: float = 0.3,
-    gamma: float = 0.0,
-    max_outer: int = 10,
+    initial_partition="modularity",
+    max_outer: int = 1,
     do_macro_merge: bool = False,
     target_K: Optional[int] = None,
     fix_x_ubcm: bool = True,
@@ -1029,6 +1134,7 @@ def iterative_leiden_dcSBM(
             fix_x_ubcm,
         )
 
+    initial_partition = _resolve_modularity_initial_partition(G, initial_partition)
     k = A.sum(axis=1)
     m_total = A.sum() / 2.0
 
@@ -1081,8 +1187,6 @@ def iterative_leiden_dcSBM(
         A,
         xs,
         initial=initial_partition,
-        theta=theta,
-        gamma=gamma,
         random_state=random_state,
         verbose=verbose,
     )
@@ -1096,8 +1200,6 @@ def iterative_leiden_dcSBM(
             G,
             A,
             target_K,
-            theta=theta,
-            gamma=gamma,
             random_state=random_state,
             verbose=verbose,
         )
@@ -1109,7 +1211,6 @@ def iterative_leiden_dcSBM(
         init_flat = Partition.from_partition(G, initial_partition).flatten()
         if flat == init_flat:
             bic0 = _bic_dcSBM(A, xs, _part2dict(flat))
-            print("[dcSBM] Early stop: partition unchanged after first pass.")
             if verbose:
                 logger.info(
                     "[dcSBM] Early stop: partition unchanged after first pass (BIC=%.2f).",
@@ -1166,7 +1267,6 @@ def iterative_leiden_dcSBM(
             best_bic, best_part = bic_val, copy(flat)
 
         msg = f"[dcSBM] iter {it}: BIC={bic_val:.2f}, communities={len(flat)}"
-        print(msg)
         if verbose:
             logger.info(msg)
 
@@ -1177,8 +1277,6 @@ def iterative_leiden_dcSBM(
             A,
             xs_ref,
             initial=flat,
-            theta=theta,
-            gamma=gamma,
             random_state=random_state,
             verbose=verbose,
         )
@@ -1191,8 +1289,6 @@ def iterative_leiden_dcSBM(
                 G,
                 A,
                 target_K,
-                theta=theta,
-                gamma=gamma,
                 random_state=random_state,
                 verbose=verbose,
             )
@@ -1200,7 +1296,6 @@ def iterative_leiden_dcSBM(
         flat_next = part_next.flatten()
 
         if flat_next == flat:
-            print("[dcSBM] Converged (stable partition).")
             if verbose:
                 logger.info("[dcSBM] Converged (stable partition).")
             break
@@ -1244,21 +1339,16 @@ def iterative_leiden_dcSBM(
                 chi_hat[r, s] = chi_hat[s, r] = u_opt[A.shape[0] + idx]
 
             true_bic = _bic_dcSBM(A, x_hat, _part2dict(flat_final), chi_hat)
-            print(f"[dcSBM] Post-hoc full-parameter BIC (exact): {true_bic:.2f}")
             if verbose:
                 logger.info(
                     "[dcSBM] Post-hoc full-parameter BIC (exact): %.2f", true_bic
                 )
             best_bic = true_bic
         else:
-            print(
-                f"[dcSBM] Post-hoc solver did not converge; keeping fixed-x BIC={best_bic:.2f}."
+            logger.warning(
+                "[dcSBM] Post-hoc solver did not converge; keeping fixed-x BIC=%.2f.",
+                best_bic,
             )
-            if verbose:
-                logger.warning(
-                    "[dcSBM] Post-hoc solver did not converge; keeping fixed-x BIC=%.2f.",
-                    best_bic,
-                )
 
     if best_part is None:
         best_part = copy(flat)

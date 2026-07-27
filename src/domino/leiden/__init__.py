@@ -26,7 +26,7 @@ Partition(G, blocks, node2block, block_degree_sums, weight_key)
 
 Leiden refinement engine
 ------------------------
-LeidenEngine.run(G, quality, *, initial=None, theta=0.0, gamma=0.0, weight=None) -> Partition
+LeidenEngine.run(G, quality, *, initial=None, weight=None) -> Partition
 - Greedy node moves maximizing a CommunityQuality objective, then refinement on
   each block and aggregation; repeats until stationary; returns a flattened partition.
 - Utilities for merges:
@@ -39,10 +39,6 @@ class CommunityQuality:
     __call__(part) -> float                  # higher is better
     delta(part, node, target_block) -> float # optional fast delta; + means improvement
 
-Notes on parameters
--------------------
-- theta (float): softmax temperature for stochastic tie-breaking during refinement.
-- gamma (float): boundary/cut filter in refinement (gamma=0 disables boundary tests).
 """
 
 from __future__ import annotations

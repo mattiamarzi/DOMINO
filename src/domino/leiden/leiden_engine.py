@@ -13,7 +13,6 @@ and the function
 from __future__ import annotations
 
 import logging
-import math
 import random
 from collections import deque
 from collections.abc import Set
@@ -21,7 +20,6 @@ from copy import copy as _shallow_copy
 from copy import deepcopy
 from typing import Dict, Optional, TypeVar, Union
 
-import networkx as nx
 import numpy as np
 from networkx import Graph
 
@@ -32,9 +30,7 @@ from .partitions_functions import (
 )
 from .partitions_functions import (
     Partition,
-    cut_size_singleton,
     ensure_edge_weights,
-    node_weight_total,
 )
 from .scoring import CommunityQuality
 
@@ -48,11 +44,9 @@ class LeidenEngine:
 
     Notes on determinism:
     ---------------------
-    The only stochastic operations inside Leiden are:
-        (i)   the shuffle of the node visitation order in `_move_nodes`
-        (ii)  the soft-probabilistic target choice in `_merge_within_subset`
-    We replace uses of the *global* RNG with a local, user-provided
-    `random.Random` instance to ensure runs are reproducible when a seed is set.
+    The node visitation order in `_move_nodes` is randomized through a local,
+    user-provided `random.Random` instance to ensure reproducibility when a seed
+    is set.
     """
 
     @staticmethod
@@ -60,8 +54,6 @@ class LeidenEngine:
         G: Graph,
         quality: CommunityQuality[T],
         initial: Optional[Partition[T]] = None,
-        theta: float = 0.0,
-        gamma: float = 0.0,
         weight: Optional[str] = None,
         random_state: Optional[Union[int, np.random.Generator, random.Random]] = None,
         verbose: int | bool = False,
@@ -78,17 +70,6 @@ class LeidenEngine:
             Objective to maximize. Higher is better.
         initial : Partition | None
             Initial partition; if None, uses singletons.
-        theta : float
-            Softness parameter controlling the stochastic choice among multiple
-            non-worse merge targets during the refinement step.
-
-            Important: theta does NOT allow moves that decrease the quality function.
-            It only affects tie-breaking between candidate targets with Δquality >= 0.
-            As theta → 0, the selection becomes deterministic (argmax over Δquality).
-            Larger values of theta increase exploration among similarly improving moves,
-            while preserving monotonic improvement of the objective.
-        gamma : float
-            Cut-resolution parameter used for selecting eligible merge targets.
         weight : str | None
             Edge attribute name carrying weights; if None, defaults to 1.
         random_state : int | np.random.Generator | random.Random | None
@@ -131,7 +112,7 @@ class LeidenEngine:
             prev = part
 
             # Refinement within communities, then build a coarsened graph.
-            refined = LeidenEngine._refine(G, part, quality, theta, gamma, py_rng)
+            refined = LeidenEngine._refine(G, part, quality)
             G = refined.aggregate_graph()
 
             # Lift previous partition to the aggregated graph.
@@ -214,14 +195,11 @@ class LeidenEngine:
         G: Graph,
         part: Partition[T],
         quality: CommunityQuality[T],
-        theta: float,
-        gamma: float,
-        py_rng: random.Random,
     ) -> Partition[T]:
         """
         Refine each community independently by allowing a node to merge with
-        other communities within the same subset when such a merge is acceptable
-        (cut constraint) and beneficial according to the quality function.
+        other communities within the same subset when it improves the quality
+        function.
 
         Parameters
         ----------
@@ -231,25 +209,13 @@ class LeidenEngine:
             Current partition on G.
         quality : CommunityQuality
             Objective to maximize.
-        theta : float
-            Stochastic tie-breaking parameter used only in the refinement step.
-
-            The refinement procedure never accepts quality-decreasing moves:
-            theta only affects the selection among candidate targets with Δquality >= 0.
-            As theta → 0 the selection becomes deterministic (argmax).
-        gamma : float
-            Cut-resolution threshold; if zero, the cut constraint is disabled.
-        py_rng : random.Random
-            RNG used for the soft selection step (see `_merge_within_subset`).
         """
         if hasattr(quality, "prepare"):
             quality.prepare(G, part)
 
         refined = Partition.singleton_partition(G, Keys.WEIGHT)
         for block in part:
-            refined = LeidenEngine._merge_within_subset(
-                G, refined, quality, theta, gamma, block, py_rng
-            )
+            refined = LeidenEngine._merge_within_subset(G, refined, quality, block)
         return refined
 
     @staticmethod
@@ -257,16 +223,12 @@ class LeidenEngine:
         G: Graph,
         part: Partition[T],
         quality: CommunityQuality[T],
-        theta: float,
-        gamma: float,
         subset: Set[T],
-        py_rng: random.Random,
     ) -> Partition[T]:
         """
         Within a given subset (a community of the previous level), consider moving
-        eligible singletons into neighboring communities of the subset. The choice
-        among non-worse targets is made stochastically with weights derived from
-        the Δquality values, controlled by `theta`.
+        eligible singletons into neighboring communities of the subset. The
+        target with the largest non-negative quality increment is selected.
 
         Parameters
         ----------
@@ -276,38 +238,11 @@ class LeidenEngine:
             Partition to modify (on G).
         quality : CommunityQuality
             Objective to evaluate moves.
-        theta : float
-            Softness parameter for the softmax-based selection among candidate
-            targets with non-negative improvement (Δquality >= 0).
-
-            Important: theta does NOT enable downhill moves. It only randomizes
-            tie-breaking among non-worse targets. As theta → 0, the selection
-            becomes deterministic (argmax over Δquality).
-        gamma : float
-            Cut-resolution parameter; nodes/targets not satisfying the cut
-            constraint are filtered out when gamma>0.
         subset : set
             The subset (community) in which we attempt merges.
-        py_rng : random.Random
-            RNG for the weighted random choice of targets.
         """
         subset_set = set(subset)
-        total_size = node_weight_total(G, subset_set)
-        use_cut = gamma > 0.0
-
-        eligible = []
-        for v in subset_set:
-            # Only consider nodes that are singletons in the current partition.
-            if len(part.community_of(v)) != 1:
-                continue
-            if not use_cut:
-                eligible.append(v)
-            else:
-                bndry = cut_size_singleton(G, v, subset_set - {v}, weight=Keys.WEIGHT)
-                if bndry >= gamma * node_weight_total(G, v) * (
-                    total_size - node_weight_total(G, v)
-                ):
-                    eligible.append(v)
+        eligible = [v for v in subset_set if len(part.community_of(v)) == 1]
 
         if not eligible:
             return part
@@ -324,42 +259,13 @@ class LeidenEngine:
             if not cand_sets:
                 continue
 
-            if use_cut:
-                ok_targets = []
-                for C in cand_sets:
-                    cut_CS = nx.cut_size(G, C, subset_set - set(C), weight=Keys.WEIGHT)
-                    if cut_CS >= gamma * node_weight_total(G, C) * (
-                        total_size - node_weight_total(G, C)
-                    ):
-                        ok_targets.append(C)
-                cand_sets = ok_targets
-                if not cand_sets:
-                    continue
-
             # Evaluate Δquality for all candidate targets and keep non-worse ones.
             improvements = [(C, quality.delta(part, v, C)) for C in cand_sets]
             improvements = [(C, dq) for (C, dq) in improvements if dq >= 0.0]
             if not improvements:
                 continue
 
-            # Softmax over (non-negative) Δq with numerical stabilization by max subtraction.
-            max_dq = max(dq for (_, dq) in improvements)
-            weights = []
-            for _, dq in improvements:
-                x = (dq - max_dq) / max(theta, 1e-12)
-                # Guard the exp to avoid over/underflow.
-                x = 700.0 if x > 700.0 else (-700.0 if x < -700.0 else x)
-                weights.append(math.e**x)
-
-            # Deterministic selection using the provided RNG:
-            # If all weights vanish, fall back to strict argmax.
-            chosen = (
-                max(improvements, key=lambda t: t[1])[0]
-                if sum(weights) <= 0.0
-                else py_rng.choices(
-                    [c for (c, _) in improvements], weights=weights, k=1
-                )[0]
-            )
+            chosen = max(improvements, key=lambda item: item[1])[0]
 
             if hasattr(quality, "apply_move"):
                 quality.apply_move(part, v, chosen)

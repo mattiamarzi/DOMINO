@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "domino-mesoscale"
-version = "0.1.0"
+version = "0.2.0"
 description = "DOMINO, Detection Of MesoscopIc structures via iNfOrmation criteria"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Mattia Marzi", email = "mattia.marzi@imtlucca.it" }]
 dependencies = [
   "numpy>=1.23",
@@ -19,7 +20,6 @@ dependencies = [
 keywords = ["networks", "mesoscales", "mesoscale-detection", "sbm", "leiden", "bic"]
 classifiers = [
   "Programming Language :: Python :: 3",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
 ]
 

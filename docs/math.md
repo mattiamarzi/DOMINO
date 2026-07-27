@@ -2,6 +2,11 @@
 
 This note summarizes the likelihoods and BIC expressions used by DOMINO.
 
+All implemented models are undirected and exclude self-loops. Binary signed
+dyads have exactly one of the states positive, negative, or absent. Weighted
+models use nonnegative integer weights and a geometric distribution on
+$\{0,1,2,\ldots\}$.
+
 Let $N$ be the number of nodes, $B$ the number of blocks, and $c_i \in \{1,\dots,B\}$
 the block label of node $i$. For each pair of blocks $(r,s)$, define:
 
@@ -146,3 +151,103 @@ Typical parameter counts:
 - Signed dcSBM: $k = 2N + B(B+1)$
 - Weighted SBM: $k = B(B+1)/2$
 - Weighted dcSBM: $k = N + B(B+1)/2$
+
+## Binary conjugate-prior evidence
+
+DOMINO minimizes minus twice the log marginal likelihood. For the SBM,
+independent uniform $\mathrm{Beta}(1,1)$ priors on the block probabilities give
+
+$$
+P(G\mid\mathrm{SBM})=
+\prod_{r\leq s}
+\frac{\mathrm{B}(L_{rs}+1,M_{rs}-L_{rs}+1)}{\mathrm{B}(1,1)}.
+$$
+
+The resulting criterion is evaluated through log-gamma functions to avoid
+underflow. Pairs with $M_{rs}=0$ contribute exactly one to the evidence and
+therefore zero to minus twice its logarithm.
+
+For the dcSBM, node fitnesses are fixed at their UBCM values. Define
+
+$$
+S_{rs}=\sum_{i<j:\{c_i,c_j\}=\{r,s\}}x_i x_j.
+$$
+
+Integrating each block affinity under a Gamma prior with shape $\alpha$ and
+rate $\beta$ gives
+
+$$
+P(G\mid\mathrm{dcSBM})=
+\prod_i x_i^{k_i}
+\prod_{r\leq s}
+\frac{\beta^\alpha\Gamma(L_{rs}+\alpha)}
+{\Gamma(\alpha)(S_{rs}+\beta)^{L_{rs}+\alpha}}.
+$$
+
+The implementation fixes the proper, exchangeable reference choice
+$\alpha_{rs}=\beta_{rs}=1$ for every pair. The resulting Gamma(1, 1) prior
+keeps the marginal likelihood well-defined while assigning the same prior to
+every block affinity. The block affinities are integrated out rather than
+point-estimated or jointly refitted after detection.
+
+## Binary Jeffreys-prior criterion
+
+Let $\mathcal{A}=\{(r,s):r\leq s,\ M_{rs}>0\}$ denote the unordered pairs
+with a finite log-volume contribution. If $M_{rs}=0$, the term $\ln M_{rs}$ is
+omitted to avoid an undefined logarithm. For non-empty communities this occurs
+only for the within-block pair of a singleton. It is distinct from $L_{rs}=0$
+with $M_{rs}>0$, where dyads were observed but the maximum-likelihood
+probability is the boundary value $\hat p_{rs}=0$.
+Using the blockwise Jeffreys integral approximation adopted here gives
+
+$$
+\mathrm{BIC}_{J,\mathrm{SBM}}
+=-2\log L+\sum_{(r,s)\in\mathcal{A}}\log M_{rs}
++\frac{B(B+1)}{2}\log\left(\frac{\pi}{2}\right).
+$$
+
+For the degree-corrected model, DOMINO uses the full block-pair count
+$B(B+1)/2$ and the Gaussian-prefactor node term $N\log[V/(2\pi)]$.
+
+$$
+\mathrm{BIC}_{J,\mathrm{dcSBM}}
+=-2\log L+\sum_{(r,s)\in\mathcal{A}}\log M_{rs}
++\frac{B(B+1)}{2}+N\log\left(\frac{V}{2\pi}\right).
+$$
+
+## Binary pointwise-Fisher criterion
+
+For the SBM, the pointwise-Fisher criterion is
+
+$$
+\mathrm{IBIC}_{\mathrm{SBM}}
+=-2\log L+\sum_{(r,s)\in\mathcal{A}}
+\Psi_{rs},
+$$
+
+where
+
+$$
+\Psi_{rs}=\begin{cases}
+\log\left[\frac{I_{rs}}{2\pi}\right],&0<L_{rs}<M_{rs},\\
+\log\left(\frac{V}{2\pi}\right),&L_{rs}\in\{0,M_{rs}\},
+\end{cases}
+$$
+
+with $I_{rs}=M_{rs}p_{rs}(1-p_{rs})$ for the SBM and the corresponding
+dyadic sum for the dcSBM.
+
+For the dcSBM, the variance term is
+$\sum_{i<j:\{c_i,c_j\}=\{r,s\}}p_{ij}(1-p_{ij})$, and
+$N\log[V/(2\pi)]$ is added.
+The unordered selector includes both node orientations and counts within-block
+dyads once.
+
+At an exact boundary, the Fisher term is undefined and DOMINO falls back to
+the corresponding plain-BIC contribution. Every interior block pair retains
+its pointwise Fisher contribution, including low-information pairs.
+
+On the fixed G10 synthetic benchmark this pointwise-Fisher criterion
+overestimates the number of communities for both SBM and dcSBM. IBIC is
+therefore retained as an experimental diagnostic and is not recommended for
+community detection; use plain BIC or the conjugate-prior criterion instead.

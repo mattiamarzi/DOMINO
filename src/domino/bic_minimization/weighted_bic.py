@@ -38,8 +38,9 @@ import logging
 import math
 import os
 import random
+from collections.abc import Collection
 from copy import copy
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import networkx as nx
 import numpy as np
@@ -67,26 +68,43 @@ from ..utils.constants import (
 
 # Optional logging helpers (safe no-ops if caller already configured logging)
 from ..utils.repro import configure_logging
+from ._quality_utils import (
+    _block_stats_after_move,
+    _block_totals,
+    _is_noop_move,
+    _labels_after_move,
+    _move_key,
+    _moved_rows,
+    _part2array_flattened,
+    _part2dict,
+    _resolve_modularity_initial_partition,
+)
 
 # -----------------------------------------------------------------------------
 # Module logger & threads
 # -----------------------------------------------------------------------------
 logger = logging.getLogger("domino.bic.weighted")
 
+
+def _resolve_weighted_initial_partition(
+    weights: np.ndarray, initial_partition: Any
+) -> Any:
+    """Resolve the weighted modularity initializer for direct pipeline calls."""
+    if isinstance(initial_partition, str) and initial_partition.lower().strip() not in {
+        "modularity",
+        "none",
+        "singleton",
+        "singletons",
+    }:
+        raise ValueError(
+            "initial_partition must be 'modularity', 'none', or a partition-like object."
+        )
+    return _resolve_modularity_initial_partition(
+        nx.from_numpy_array(weights), initial_partition
+    )
+
 N_THREADS = max(1, int(os.getenv("THREADS", os.cpu_count() or 1)))
 set_num_threads(N_THREADS)
-
-
-# -----------------------------------------------------------------------------
-# Utilities
-# -----------------------------------------------------------------------------
-def _part2dict(part: Partition) -> Dict[int, int]:
-    """Flatten a Partition into {node → community}."""
-    mapping: Dict[int, int] = {}
-    for cid, block in enumerate(part):
-        for v in block:
-            mapping[v] = cid
-    return mapping
 
 
 # ---- Weighted block sums L_obs (upper triangle semantics) -------------------
@@ -99,25 +117,7 @@ def _build_L_obs_weighted(A: np.ndarray, c: np.ndarray) -> np.ndarray:
 
     Returns L_obs (R,R) with L_obs[r,s] = L_obs[s,r], diag already halved correctly.
     """
-    R = int(c.max()) + 1
-    L = np.zeros((R, R), dtype=float)
-
-    iu, ju = np.triu_indices_from(A, k=1)
-    w = A[iu, ju]
-    nz = w != 0
-    iu = iu[nz]
-    ju = ju[nz]
-    w = w[nz]
-    ci = c[iu]
-    cj = c[ju]
-    same = ci == cj
-    if np.any(same):
-        np.add.at(L, (ci[same], cj[same]), w[same])  # ci==cj → diagonal
-    diff = ~same
-    if np.any(diff):
-        np.add.at(L, (ci[diff], cj[diff]), w[diff])
-        np.add.at(L, (cj[diff], ci[diff]), w[diff])
-    return L
+    return _block_totals(A, c, int(c.max()) + 1)
 
 
 # -----------------------------------------------------------------------------
@@ -286,8 +286,6 @@ def _split_largest_community_with_leiden_wSBM(
     part: Partition,
     G: nx.Graph,
     A: np.ndarray,
-    theta: float,
-    gamma: float,
     random_state: Optional[Union[int, np.random.Generator, random.Random]],
     verbose: int | bool = False,
 ) -> Partition:
@@ -347,8 +345,6 @@ def _split_largest_community_with_leiden_wSBM(
         G_sub,
         qf_sub,
         initial=None,
-        theta=theta,
-        gamma=gamma,
         random_state=random_state,
         verbose=verbose,
     ).flatten()
@@ -385,8 +381,6 @@ def _enforce_target_K_exact_wSBM(
     G: nx.Graph,
     A: np.ndarray,
     K_target: int,
-    theta: float,
-    gamma: float,
     random_state: Optional[Union[int, np.random.Generator, random.Random]],
     verbose: int | bool = False,
     max_iters: int = 50,
@@ -426,9 +420,7 @@ def _enforce_target_K_exact_wSBM(
     while len(part) < K_target and it < max_iters:
         it += 1
         prev_B = len(part)
-        part = _split_largest_community_with_leiden_wSBM(
-            part, G, A, theta, gamma, random_state, verbose
-        )
+        part = _split_largest_community_with_leiden_wSBM(part, G, A, random_state, verbose)
         B_new = len(part)
         if B_new <= prev_B:
             # No effective split, cannot approach K_target further
@@ -469,23 +461,39 @@ def _wsbm_loglik(A: np.ndarray, comm: np.ndarray, com_sizes: np.ndarray) -> floa
                 if ci != cj:
                     L[cj, ci] += w
 
+    return _wsbm_loglik_from_stats(L, com_sizes)
+
+
+@njit(cache=True, fastmath=True)
+def _wsbm_loglik_from_stats(L: np.ndarray, com_sizes: np.ndarray) -> float:
+    """Compute geometric wSBM log-likelihood from sufficient statistics."""
+    B = com_sizes.size
     ll = 0.0
     for r in range(B):
         nr = int(com_sizes[r])
         Mrr = nr * (nr - 1) // 2
-        if Mrr > 0 and L[r, r] > 0.0:
-            z = L[r, r] / Mrr
-            if z < Z_MIN:
-                z = Z_MIN
-            ll += L[r, r] * math.log(z) - (L[r, r] + Mrr) * math.log(1.0 + z)
+        ll += _ll_pair_wgeom(L[r, r], Mrr)
         for s in range(r + 1, B):
             Mrs = int(com_sizes[r]) * int(com_sizes[s])
-            if Mrs > 0 and L[r, s] > 0.0:
-                z = L[r, s] / Mrs
-                if z < Z_MIN:
-                    z = Z_MIN
-                ll += L[r, s] * math.log(z) - (L[r, s] + Mrs) * math.log(1.0 + z)
+            ll += _ll_pair_wgeom(L[r, s], Mrs)
     return ll
+
+
+def _bic_wsbm_from_stats(n_nodes: int, totals: np.ndarray, sizes: np.ndarray) -> float:
+    """Compute geometric wSBM BIC from sufficient statistics."""
+    n_blocks = sizes.size
+    log_likelihood = _wsbm_loglik_from_stats(totals, sizes)
+    n_parameters = n_blocks * (n_blocks + 1) // 2
+    n_dyads = n_nodes * (n_nodes - 1) / 2.0
+    return n_parameters * math.log(n_dyads) - 2.0 * log_likelihood
+
+
+def _bic_wsbm_from_labels(A: np.ndarray, labels: np.ndarray) -> float:
+    """Compute geometric wSBM BIC from compact block labels."""
+    n_blocks = int(labels.max()) + 1
+    sizes = np.bincount(labels, minlength=n_blocks)
+    totals = _block_totals(A, labels, n_blocks)
+    return _bic_wsbm_from_stats(A.shape[0], totals, sizes)
 
 
 def _bic_wsbm(A: np.ndarray, comm_dict: Dict[int, int]) -> float:
@@ -497,13 +505,7 @@ def _bic_wsbm(A: np.ndarray, comm_dict: Dict[int, int]) -> float:
     comm = np.empty(N, dtype=np.int64)
     for i in range(N):
         comm[i] = comm_dict[i]
-    B = comm.max() + 1
-    sizes = np.bincount(comm, minlength=B)
-
-    logL = _wsbm_loglik(A, comm, sizes)
-    k = B * (B + 1) // 2
-    V = N * (N - 1) / 2.0
-    return k * math.log(V) - 2.0 * logL
+    return _bic_wsbm_from_labels(A, comm)
 
 
 class Weighted_SBM_BIC_Quality:
@@ -511,36 +513,109 @@ class Weighted_SBM_BIC_Quality:
 
     def __init__(self, A: np.ndarray):
         self.A = A
+        self._current_score: Optional[float] = None
+        self._current_labels: Optional[np.ndarray] = None
+        self._current_totals: Optional[np.ndarray] = None
+        self._current_sizes: Optional[np.ndarray] = None
+        self._active_partition: Optional[Partition] = None
+        self._pending_scores: Dict[Tuple[int, int], float] = {}
 
-    def __call__(self, part):
-        return -_bic_wsbm(self.A, _part2dict(part.flatten()))
+    def __call__(self, part: Partition) -> float:
+        labels = _part2array_flattened(part, self.A.shape[0])
+        return -_bic_wsbm_from_labels(self.A, labels)
 
-    def delta(self, part, v, target):
-        old = self.__call__(part)
-        new = copy(part).move_node(v, target)
-        return self.__call__(new) - old
+    def _reset_cache(self, part: Partition) -> None:
+        self._current_labels = _part2array_flattened(part, self.A.shape[0])
+        n_blocks = int(self._current_labels.max()) + 1
+        self._current_totals = _block_totals(self.A, self._current_labels, n_blocks)
+        self._current_sizes = np.bincount(self._current_labels, minlength=n_blocks)
+        self._current_score = -_bic_wsbm_from_stats(
+            self.A.shape[0], self._current_totals, self._current_sizes
+        )
+        self._active_partition = part
+        self._pending_scores.clear()
+
+    def _candidate_state(
+        self, part: Partition, node: int, target: Collection[int]
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        assert self._current_labels is not None
+        assert self._current_totals is not None
+        assert self._current_sizes is not None
+        source_block = int(part._node2block[node])
+        target_block = (
+            int(part._node2block[next(iter(target))]) if target else len(part)
+        )
+        labels = _labels_after_move(part, self._current_labels, node, target)
+        totals, sizes = _block_stats_after_move(
+            self.A,
+            self._current_labels,
+            self._current_totals,
+            self._current_sizes,
+            _moved_rows(part, node),
+            source_block,
+            target_block,
+        )
+        return labels, totals, sizes
+
+    def prepare(self, _G: nx.Graph, part: Partition) -> None:
+        self._reset_cache(part)
+
+    def delta(self, part: Partition, v: int, target: Collection[int]) -> float:
+        if _is_noop_move(part, v, target):
+            return 0.0
+        if (
+            self._active_partition is not part
+            or self._current_score is None
+            or self._current_labels is None
+            or self._current_totals is None
+            or self._current_sizes is None
+        ):
+            self._reset_cache(part)
+        _, totals, sizes = self._candidate_state(part, v, target)
+        new_score = -_bic_wsbm_from_stats(self.A.shape[0], totals, sizes)
+        self._pending_scores[_move_key(part, v, target)] = new_score
+        return new_score - self._current_score
+
+    def apply_move(self, part: Partition, v: int, target: Collection[int]) -> None:
+        key = _move_key(part, v, target)
+        new_score = self._pending_scores.get(key)
+        if (
+            self._current_labels is None
+            or self._current_totals is None
+            or self._current_sizes is None
+        ):
+            self._reset_cache(part)
+        (
+            self._current_labels,
+            self._current_totals,
+            self._current_sizes,
+        ) = self._candidate_state(part, v, target)
+        if new_score is None:
+            new_score = -_bic_wsbm_from_stats(
+                self.A.shape[0], self._current_totals, self._current_sizes
+            )
+        self._current_score = new_score
+        self._active_partition = part
+        self._pending_scores.clear()
 
 
 def leiden_weighted_sbm(
     G: nx.Graph,
     A: np.ndarray,
     *,
-    initial=None,
-    theta: float = 0.3,
-    gamma: float = 0.0,
+    initial="modularity",
     random_state: Optional[Union[int, np.random.Generator, random.Random]] = None,
     verbose: int | bool = False,
 ):
     """One Leiden pass maximizing −BIC for geometric wSBM."""
     if verbose:
         configure_logging(verbose=bool(verbose))
-        logger.info("Leiden (wSBM): pass start (theta=%.3f, gamma=%.3f)", theta, gamma)
+        logger.info("Leiden (wSBM): pass start")
+    initial = _resolve_weighted_initial_partition(A, initial)
     return LeidenEngine.run(
         G,
         Weighted_SBM_BIC_Quality(A),
         initial,
-        theta,
-        gamma,
         random_state=random_state,
         verbose=verbose,
     )
@@ -550,10 +625,8 @@ def iterative_leiden_wSBM(
     G: nx.Graph,
     A: np.ndarray,
     *,
-    initial_partition=None,
-    theta: float = 0.3,
-    gamma: float = 0.0,
-    max_outer: int = 10,
+    initial_partition="modularity",
+    max_outer: int = 1,
     do_macro_merge: bool = False,
     target_K: Optional[int] = None,
     random_state: Optional[Union[int, np.random.Generator, random.Random]] = None,
@@ -571,6 +644,7 @@ def iterative_leiden_wSBM(
             str(target_K),
         )
 
+    initial_partition = _resolve_weighted_initial_partition(A, initial_partition)
     qf = Weighted_SBM_BIC_Quality(A)
 
     init_flat = None
@@ -581,22 +655,17 @@ def iterative_leiden_wSBM(
         G,
         A,
         initial=initial_partition,
-        theta=theta,
-        gamma=gamma,
         random_state=random_state,
         verbose=verbose,
     )
     if do_macro_merge:
         part = macro_merge_partition(part, qf)
     if target_K is not None:
-        part = _enforce_target_K_exact_wSBM(
-            part, G, A, target_K, theta, gamma, random_state, verbose
-        )
+        part = _enforce_target_K_exact_wSBM(part, G, A, target_K, random_state, verbose)
     flat = part.flatten()
 
     if init_flat is not None and flat == init_flat:
         bic0 = _bic_wsbm(A, _part2dict(flat))
-        print("[wSBM] Early stop: partition unchanged after first pass.")
         if verbose:
             logger.info(
                 "[wSBM] Early stop: partition unchanged after first pass (BIC=%.2f).",
@@ -609,7 +678,6 @@ def iterative_leiden_wSBM(
 
     for it in range(1, max_outer + 1):
         msg = f"[wSBM] iter {it}: BIC={best_bic:.2f}, communities={len(flat)}"
-        print(msg)
         if verbose:
             logger.info(msg)
 
@@ -617,21 +685,16 @@ def iterative_leiden_wSBM(
             G,
             A,
             initial=flat,
-            theta=theta,
-            gamma=gamma,
             random_state=random_state,
             verbose=verbose,
         )
         if do_macro_merge:
             nxt = macro_merge_partition(nxt, qf)
         if target_K is not None:
-            nxt = _enforce_target_K_exact_wSBM(
-                nxt, G, A, target_K, theta, gamma, random_state, verbose
-            )
+            nxt = _enforce_target_K_exact_wSBM(nxt, G, A, target_K, random_state, verbose)
         flat_next = nxt.flatten()
 
         if flat_next == flat:
-            print("[wSBM] Converged (stable partition).")
             if verbose:
                 logger.info("[wSBM] Converged (stable partition).")
             break
@@ -708,6 +771,23 @@ def _chi_from_partition_and_x_weighted(
     return chi
 
 
+def _bic_w_dcSBM_from_labels(
+    A: np.ndarray,
+    xs: np.ndarray,
+    comm: np.ndarray,
+    chi: Optional[np.ndarray] = None,
+) -> float:
+    """Compute geometric weighted dcSBM BIC from compact block labels."""
+    N = A.shape[0]
+    B = int(comm.max()) + 1
+    if chi is None:
+        chi = _chi_from_partition_and_x_weighted(A, comm, xs)
+    logL = _w_dc_loglik(A, xs, comm, chi)
+    kappa = N + (B * (B + 1)) // 2
+    V = N * (N - 1) / 2.0
+    return kappa * math.log(V) - 2.0 * logL
+
+
 def _bic_w_dcSBM(
     A: np.ndarray,
     xs: np.ndarray,
@@ -722,15 +802,7 @@ def _bic_w_dcSBM(
     """
     N = A.shape[0]
     comm = np.fromiter((comm_dict[i] for i in range(N)), dtype=np.int64)
-    B = comm.max() + 1
-
-    if chi is None:
-        chi = _chi_from_partition_and_x_weighted(A, comm, xs)
-
-    logL = _w_dc_loglik(A, xs, comm, chi)
-    kappa = N + (B * (B + 1)) // 2
-    V = N * (N - 1) / 2.0
-    return kappa * math.log(V) - 2.0 * logL
+    return _bic_w_dcSBM_from_labels(A, xs, comm, chi)
 
 
 class Weighted_DC_BIC_Quality:
@@ -738,14 +810,52 @@ class Weighted_DC_BIC_Quality:
 
     def __init__(self, A: np.ndarray, xs: np.ndarray):
         self.A, self.xs = A, xs
+        self._current_score: Optional[float] = None
+        self._current_labels: Optional[np.ndarray] = None
+        self._active_partition: Optional[Partition] = None
+        self._pending_scores: Dict[Tuple[int, int], float] = {}
 
-    def __call__(self, part):
-        return -_bic_w_dcSBM(self.A, self.xs, _part2dict(part.flatten()))
+    def __call__(self, part: Partition) -> float:
+        labels = _part2array_flattened(part, self.A.shape[0])
+        return -_bic_w_dcSBM_from_labels(self.A, self.xs, labels)
 
-    def delta(self, part, v, target):
-        old = self.__call__(part)
-        new = copy(part).move_node(v, target)
-        return self.__call__(new) - old
+    def _reset_cache(self, part: Partition) -> None:
+        self._current_labels = _part2array_flattened(part, self.A.shape[0])
+        self._current_score = -_bic_w_dcSBM_from_labels(
+            self.A, self.xs, self._current_labels
+        )
+        self._active_partition = part
+        self._pending_scores.clear()
+
+    def prepare(self, _G: nx.Graph, part: Partition) -> None:
+        self._reset_cache(part)
+
+    def delta(self, part: Partition, v: int, target: Collection[int]) -> float:
+        if _is_noop_move(part, v, target):
+            return 0.0
+        if (
+            self._active_partition is not part
+            or self._current_score is None
+            or self._current_labels is None
+        ):
+            self._reset_cache(part)
+        labels = _labels_after_move(part, self._current_labels, v, target)
+        new_score = -_bic_w_dcSBM_from_labels(self.A, self.xs, labels)
+        self._pending_scores[_move_key(part, v, target)] = new_score
+        return new_score - self._current_score
+
+    def apply_move(self, part: Partition, v: int, target: Collection[int]) -> None:
+        key = _move_key(part, v, target)
+        new_score = self._pending_scores.get(key)
+        if self._current_labels is None:
+            self._reset_cache(part)
+        assert self._current_labels is not None
+        self._current_labels = _labels_after_move(part, self._current_labels, v, target)
+        if new_score is None:
+            new_score = -_bic_w_dcSBM_from_labels(self.A, self.xs, self._current_labels)
+        self._current_score = new_score
+        self._active_partition = part
+        self._pending_scores.clear()
 
 
 def leiden_weighted_dcSBM(
@@ -753,24 +863,19 @@ def leiden_weighted_dcSBM(
     A: np.ndarray,
     xs: np.ndarray,
     *,
-    initial=None,
-    theta: float = 0.3,
-    gamma: float = 0.0,
+    initial="modularity",
     random_state: Optional[Union[int, np.random.Generator, random.Random]] = None,
     verbose: int | bool = False,
 ):
     """One Leiden pass maximizing −BIC for the weighted dcSBM."""
     if verbose:
         configure_logging(verbose=bool(verbose))
-        logger.info(
-            "Leiden (wdcSBM): pass start (theta=%.3f, gamma=%.3f)", theta, gamma
-        )
+        logger.info("Leiden (wdcSBM): pass start")
+    initial = _resolve_weighted_initial_partition(A, initial)
     return LeidenEngine.run(
         G,
         Weighted_DC_BIC_Quality(A, xs),
         initial,
-        theta,
-        gamma,
         random_state=random_state,
         verbose=verbose,
     )
@@ -780,10 +885,8 @@ def iterative_leiden_wdcSBM(
     G: nx.Graph,
     A: np.ndarray,
     *,
-    initial_partition=None,
-    theta: float = 0.3,
-    gamma: float = 0.0,
-    max_outer: int = 10,
+    initial_partition="modularity",
+    max_outer: int = 1,
     do_macro_merge: bool = False,
     target_K: Optional[int] = None,
     fix_x_wcm: bool = True,
@@ -808,6 +911,7 @@ def iterative_leiden_wdcSBM(
             fix_x_wcm,
         )
 
+    initial_partition = _resolve_weighted_initial_partition(A, initial_partition)
     s = A.sum(axis=1)  # node strengths
     W_total = A.sum() / 2.0
 
@@ -822,17 +926,13 @@ def iterative_leiden_wdcSBM(
         A,
         xs,
         initial=initial_partition,
-        theta=theta,
-        gamma=gamma,
         random_state=random_state,
         verbose=verbose,
     )
     if do_macro_merge:
         part = macro_merge_partition(part, qf)
     if target_K is not None:
-        part = _enforce_target_K_exact_wSBM(
-            part, G, A, target_K, theta, gamma, random_state, verbose
-        )
+        part = _enforce_target_K_exact_wSBM(part, G, A, target_K, random_state, verbose)
     flat = part.flatten()
 
     # Early stop when initializer unchanged
@@ -845,7 +945,6 @@ def iterative_leiden_wdcSBM(
                     c[v] = r
             chi = _chi_from_partition_and_x_weighted(A, c, xs)
             bic0 = _bic_w_dcSBM(A, xs, _part2dict(flat), chi)
-            print("[wdcSBM] Early stop: partition unchanged after first pass.")
             if verbose:
                 logger.info(
                     "[wdcSBM] Early stop: partition unchanged after first pass (BIC=%.2f).",
@@ -897,7 +996,6 @@ def iterative_leiden_wdcSBM(
         if bic_val < best_bic:
             best_bic, best_part = bic_val, copy(flat)
         msg = f"[wdcSBM] iter {it}: BIC={bic_val:.2f}, communities={len(flat)}"
-        print(msg)
         if verbose:
             logger.info(msg)
 
@@ -907,21 +1005,16 @@ def iterative_leiden_wdcSBM(
             A,
             xs_ref,
             initial=flat,
-            theta=theta,
-            gamma=gamma,
             random_state=random_state,
             verbose=verbose,
         )
         if do_macro_merge:
             part_next = macro_merge_partition(part_next, qf)
         if target_K is not None:
-            part_next = _enforce_target_K_exact_wSBM(
-                part_next, G, A, target_K, theta, gamma, random_state, verbose
-            )
+            part_next = _enforce_target_K_exact_wSBM(part_next, G, A, target_K, random_state, verbose)
         flat_next = part_next.flatten()
 
         if flat_next == flat:
-            print("[wdcSBM] Converged (stable partition).")
             if verbose:
                 logger.info("[wdcSBM] Converged (stable partition).")
             break
@@ -963,21 +1056,15 @@ def iterative_leiden_wdcSBM(
                     chi_hat[r, s_] = chi_hat[s_, r] = u_opt[A.shape[0] + idx]
                     idx += 1
             true_bic = _bic_w_dcSBM(A, x_hat, _part2dict(flat_final), chi_hat)
-            print(f"[wdcSBM] Post-hoc full-parameter BIC (exact): {true_bic:.2f}")
             if verbose:
                 logger.info(
                     "[wdcSBM] Post-hoc full-parameter BIC (exact): %.2f", true_bic
                 )
             best_bic = true_bic
         else:
-            print(
-                f"[wdcSBM] Post-hoc solver did not converge "
-                f"Keeping fixed-x BIC={best_bic:.2f}."
+            logger.warning(
+                "[wdcSBM] Post-hoc solver did not converge; keeping fixed-x BIC=%.2f.",
+                best_bic,
             )
-            if verbose:
-                logger.warning(
-                    "[wdcSBM] Post-hoc solver did not converge; keeping fixed-x BIC=%.2f.",
-                    best_bic,
-                )
 
     return best_part if best_part is not None else flat, best_bic

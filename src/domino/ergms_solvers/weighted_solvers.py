@@ -64,6 +64,8 @@ from ..utils.constants import (
     Z_MIN,  # lower bound on z = x_i x_j [χ_{rs}]
 )
 
+_DCSBM_PARALLEL_MIN_NODES = 768
+
 # ---------------------------------------------------------------------------
 # WARNING SUPPRESSION
 # ---------------------------------------------------------------------------
@@ -358,6 +360,42 @@ def _residuals_wdcSBM_log(
     return res
 
 
+@njit(cache=True, fastmath=True)
+def _residuals_wdcSBM_serial(
+    u: np.ndarray,
+    strengths: np.ndarray,
+    c: np.ndarray,
+    L_obs: np.ndarray,
+    block_pairs: np.ndarray,
+    idx_map: np.ndarray,
+) -> np.ndarray:
+    """Evaluate weighted-dcSBM residuals without parallel scheduling overhead."""
+    n_nodes = strengths.size
+    n_pairs = block_pairs.shape[0]
+    x = np.exp(u[:n_nodes])
+    chi = np.exp(u[n_nodes:])
+    expected_strengths = np.zeros(n_nodes)
+    expected_blocks = np.zeros(n_pairs)
+
+    for i in range(n_nodes):
+        for j in range(i + 1, n_nodes):
+            pair = idx_map[c[i], c[j]]
+            expected_weight = x[i] * x[j] * chi[pair]
+            if expected_weight < Z_MIN:
+                expected_weight = Z_MIN
+            expected_strengths[i] += expected_weight
+            expected_strengths[j] += expected_weight
+            expected_blocks[pair] += expected_weight
+
+    residual = np.empty(n_nodes + n_pairs)
+    for i in range(n_nodes):
+        residual[i] = expected_strengths[i] - strengths[i]
+    for pair in range(n_pairs):
+        r, s = block_pairs[pair]
+        residual[n_nodes + pair] = expected_blocks[pair] - L_obs[r, s]
+    return residual
+
+
 def solve_wdcSBM_iterative(
     s: np.ndarray,
     c: np.ndarray,
@@ -414,8 +452,14 @@ def solve_wdcSBM_iterative(
 
     block_pairs, idx_map = _make_block_struct(c)
 
+    residual_kernel = (
+        _residuals_wdcSBM_serial
+        if get_num_threads() == 1 or s.size < _DCSBM_PARALLEL_MIN_NODES
+        else _residuals_wdcSBM_log
+    )
+
     def f_res(logu: np.ndarray) -> np.ndarray:
-        return _residuals_wdcSBM_log(logu, s, c, L_obs, block_pairs, idx_map)
+        return residual_kernel(logu, s, c, L_obs, block_pairs, idx_map)
 
     # Guarded logs for positivity
     z0 = np.log(np.maximum(u_init, EPS))

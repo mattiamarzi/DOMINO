@@ -30,6 +30,10 @@ from ..utils.constants import (
     TOL_UBCM,  # 1e-6
 )
 
+# Below this size, a serial Numba kernel avoids more thread-management overhead
+# than parallel execution can recover. Larger systems retain the parallel path.
+_DCSBM_PARALLEL_MIN_NODES = 768
+
 # ---------------------------------------------------------------------------
 # WARNING SUPPRESSION
 # ---------------------------------------------------------------------------
@@ -341,6 +345,44 @@ def _residuals_numba(
     return res
 
 
+@njit(cache=True, fastmath=True)
+def _residuals_serial_numba(
+    u: np.ndarray,
+    k: np.ndarray,
+    c: np.ndarray,
+    L_obs: np.ndarray,
+    block_pairs: np.ndarray,
+    idx_map: np.ndarray,
+) -> np.ndarray:
+    """Evaluate dcSBM residuals without parallel scheduling overhead."""
+    n_nodes = k.shape[0]
+    n_pairs = block_pairs.shape[0]
+    x = np.exp(u[:n_nodes])
+    chi = np.exp(u[n_nodes:])
+
+    expected_degree = np.zeros(n_nodes)
+    expected_blocks = np.zeros(n_pairs)
+    for i in range(n_nodes):
+        xi = x[i]
+        source_block = c[i]
+        for j in range(i + 1, n_nodes):
+            pair_index = idx_map[source_block, c[j]]
+            z = xi * x[j] * chi[pair_index]
+            probability = z / (1.0 + z)
+            expected_degree[i] += probability
+            expected_degree[j] += probability
+            expected_blocks[pair_index] += probability
+
+    residual = np.empty(n_nodes + n_pairs)
+    for i in range(n_nodes):
+        residual[i] = expected_degree[i] - k[i]
+    for pair_index in range(n_pairs):
+        r = block_pairs[pair_index, 0]
+        s = block_pairs[pair_index, 1]
+        residual[n_nodes + pair_index] = expected_blocks[pair_index] - L_obs[r, s]
+    return residual
+
+
 def solve_dcSBM_iterative(
     k: np.ndarray,
     c: np.ndarray,
@@ -399,8 +441,14 @@ def solve_dcSBM_iterative(
     # Precompute block structure and wrap residual function in log-space
     block_pairs, idx_map = _make_block_struct(c)
 
+    residual_kernel = (
+        _residuals_serial_numba
+        if get_num_threads() == 1 or k.size < _DCSBM_PARALLEL_MIN_NODES
+        else _residuals_numba
+    )
+
     def f_res(logu: np.ndarray) -> np.ndarray:
-        return _residuals_numba(logu, k, c, L_obs, block_pairs, idx_map)
+        return residual_kernel(logu, k, c, L_obs, block_pairs, idx_map)
 
     # Initialize logs (guarded to keep logs finite)
     alpha0 = np.log(np.maximum(u_init[: k.size], EPS))

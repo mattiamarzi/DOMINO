@@ -9,6 +9,7 @@ negative between-block edges. This ensures the signed objective is exercised.
 from __future__ import annotations
 
 import numpy as np
+from pytest import CaptureFixture
 
 from domino import detect_communities
 from domino.leiden.partitions_functions import Partition
@@ -16,7 +17,7 @@ from domino.leiden.partitions_functions import Partition
 from .conftest import sbm_signed
 
 
-def test_detect_signed_ssbm_small() -> None:
+def test_detect_signed_ssbm_small(capsys: CaptureFixture[str]) -> None:
     """The signed SBM pipeline should require negative edges and return a valid partition."""
     inst = sbm_signed(n=100)
     assert np.any(inst.A < 0), "Synthetic signed instance must contain negative edges."
@@ -26,9 +27,7 @@ def test_detect_signed_ssbm_small() -> None:
         inst.A,
         mode="signed",
         degree_corrected=False,
-        max_outer=3,
-        theta=0.0,
-        gamma=0.0,
+        max_outer=1,
     )
 
     assert isinstance(bic, float)
@@ -36,3 +35,4 @@ def test_detect_signed_ssbm_small() -> None:
     assert isinstance(part, Partition)
     assert Partition.is_partition(inst.G, part)
     assert 1 <= len(part) <= inst.A.shape[0]
+    assert capsys.readouterr().out == ""

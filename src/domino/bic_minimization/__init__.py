@@ -21,30 +21,43 @@ Pipelines (return (Partition, best_bic))
 ----------------------------------------
 Binary:
   iterative_leiden_SBM(
-      G, A, *, initial_partition=None|"modularity",
-      theta=0.0, gamma=0.0, max_outer=5,
+      G, A, *, initial_partition="modularity",
+      max_outer=1,
       do_macro_merge=False, target_K=None
   )
 
   iterative_leiden_dcSBM(
-      G, A, *, initial_partition=None|"modularity",
-      theta=0.0, gamma=0.0, max_outer=5,
+      G, A, *, initial_partition="modularity",
+      max_outer=1,
       do_macro_merge=False, target_K=None,
       fix_x_ubcm=True
   )
   # fix_x_ubcm=True: freeze x from a single UBCM solve, update chi each outer pass;
   # a post-hoc full dcSBM solve computes the exact BIC for the best partition.
 
+Binary alternative criteria:
+  iterative_leiden_conjugate_SBM(...)
+  iterative_leiden_conjugate_dcSBM(...)
+  iterative_leiden_jeffreys_SBM(...)
+  iterative_leiden_jeffreys_dcSBM(...)
+  iterative_leiden_ibic_SBM(...)
+  iterative_leiden_ibic_dcSBM(...)
+
+The pointwise-Fisher criterion uses the plain-BIC penalty at exact boundaries
+and the local Fisher contribution for every interior block pair. It
+overfragments the G10 benchmark and is retained for experimental reproduction,
+not recommended for detection.
+
 Signed:
   iterative_leiden_sSBM(
-      G, Apos, Aneg, *, initial_partition=None|"modularity"|"pos_modularity",
-      theta=0.0, gamma=0.0, max_outer=5,
+      G, Apos, Aneg, *, initial_partition="modularity"|"pos_modularity",
+      max_outer=1,
       do_macro_merge=False, target_K=None
   )
 
   iterative_leiden_sdcSBM(
-      G, Apos, Aneg, *, initial_partition=None|"modularity"|"pos_modularity",
-      theta=0.0, gamma=0.0, max_outer=5,
+      G, Apos, Aneg, *, initial_partition="modularity"|"pos_modularity",
+      max_outer=1,
       do_macro_merge=False, target_K=None,
       fix_x_scm=True
   )
@@ -53,14 +66,14 @@ Signed:
 
 Weighted (geometric):
   iterative_leiden_wSBM(
-      G, W, *, initial_partition=None|"modularity",
-      theta=0.0, gamma=0.0, max_outer=5,
+      G, W, *, initial_partition="modularity",
+      max_outer=1,
       do_macro_merge=False, target_K=None
   )
 
   iterative_leiden_wdcSBM(
-      G, W, *, initial_partition=None|"modularity",
-      theta=0.0, gamma=0.0, max_outer=5,
+      G, W, *, initial_partition="modularity",
+      max_outer=1,
       do_macro_merge=False, target_K=None,
       fix_x_wcm=True
   )
@@ -71,12 +84,27 @@ Weighted (geometric):
 from __future__ import annotations
 
 from .binary_bic import iterative_leiden_dcSBM, iterative_leiden_SBM
+from .conjugate_priors import (
+    iterative_leiden_conjugate_dcSBM,
+    iterative_leiden_conjugate_SBM,
+)
+from .ibic import iterative_leiden_ibic_dcSBM, iterative_leiden_ibic_SBM
+from .jeffreys_bic import (
+    iterative_leiden_jeffreys_dcSBM,
+    iterative_leiden_jeffreys_SBM,
+)
 from .signed_bic import iterative_leiden_sdcSBM, iterative_leiden_sSBM
 from .weighted_bic import iterative_leiden_wdcSBM, iterative_leiden_wSBM
 
 __all__ = [
     "iterative_leiden_SBM",
     "iterative_leiden_dcSBM",
+    "iterative_leiden_conjugate_SBM",
+    "iterative_leiden_conjugate_dcSBM",
+    "iterative_leiden_jeffreys_SBM",
+    "iterative_leiden_jeffreys_dcSBM",
+    "iterative_leiden_ibic_SBM",
+    "iterative_leiden_ibic_dcSBM",
     "iterative_leiden_sSBM",
     "iterative_leiden_sdcSBM",
     "iterative_leiden_wSBM",

@@ -10,6 +10,7 @@
 
 - [`detect(...)`](#detect) — recommended entry point (optional plotting and/or reporting)
 - [`detect_communities(...)`](#detect_communities) — core solver (no plotting, no printing)
+- [Binary alternative criteria](#binary-alternative-criteria) — conjugate, Jeffreys, and IBIC pipelines
 - [`process_graph(...)`](#process_graph) — plotting/report helper (advanced users)
 - [Parameter cheat sheet](#parameter-cheat-sheet) — quick meanings + recommended defaults
 - [Usage patterns](#usage-patterns) — copy-paste code snippets for common cases
@@ -32,14 +33,15 @@ detect(
     mode="binary",
     Aneg=None,
     degree_corrected=False,
-    initial_partition=None,
-    max_outer=5,
+    initial_partition="modularity",
+    max_outer=1,
     do_macro_merge=False,
     target_K=None,
     fix_x=None,
     viz=False,        # bool OR dict of kwargs forwarded to process_graph
     report=False,     # bool OR dict of kwargs forwarded to process_graph
 ) -> dict
+```
 
 ### Returns
 
@@ -67,10 +69,8 @@ detect_communities(
     mode="binary",                  # "binary" | "signed" | "weighted"
     Aneg=None,                      # ONLY for mode="signed": optional negative layer
     degree_corrected=False,         # False → SBM/sSBM/wSBM; True → dcSBM/sdcSBM/wdcSBM
-    initial_partition=None,         # None | "modularity" | "pos_modularity"(signed) | partition-like
-    theta=0.0,                      # Advanced (rarely needed)
-    gamma=0.0,                      # Advanced (rarely needed)
-    max_outer=5,                   # Max Leiden ↔ parameter re-fit cycles
+    initial_partition="modularity", # None | "modularity" | "pos_modularity"(signed) | partition-like
+    max_outer=1,                   # Recommended maximum Leiden ↔ parameter re-fit cycles
     do_macro_merge=False,           # Optional BIC-based macro merges after each pass
     target_K=None,                  # Enforce exactly K communities (BIC-aware greedy merges)
     fix_x=None                      # dc* only; default True (freeze x after first solve)
@@ -112,20 +112,63 @@ detect_communities(
 | `mode` | `str` | `"binary"` | all | Model family: `"binary"`, `"signed"`, `"weighted"` | Match your data; use `"signed"` only if you truly have negative edges |
 | `Aneg` | `np.ndarray or None` | `None` | signed | Optional **negative** layer if you pass `A` as positive layer | Usually pass a single signed matrix and let it split layers |
 | `degree_corrected` | `bool` | `False` | all | Turn on node factors \(x_i\) and block affinities \(\chi_{rs}\) | Use `True` if degree/strength heterogeneity is strong |
-| `initial_partition` | `None` / `str` / partition‑like | `None` | all | Warm start: `"modularity"` in all modes; `"pos_modularity"` for signed; or pass a partition | `None` is fine; try `"modularity"` on large/noisy graphs |
-| `max_outer` | `int` | `5` | dc* esp. | Max *Leiden ↔ parameter* outer iterations | 5–10 is typical; 3 often enough |
+| `initial_partition` | `None` / `str` / partition‑like | `"modularity"` | all | Default greedy-modularity warm start; `"pos_modularity"` is also available for signed data; pass `None` for singletons or provide a partition | Keep the default unless a specific warm start is required |
+| `max_outer` | `int` | `1` | dc* esp. | Max *Leiden ↔ parameter* outer iterations | `1` is the recommended default |
 | `do_macro_merge` | `bool` | `False` | all | After each pass, greedily merge blocks when BIC improves | Leave `False`; enable when you want extra coarsening |
 | `target_K` | `int or None` | `None` | all | Enforce **exactly K** communities via BIC‑aware merges | Use when you need a fixed K (model‑aware) |
 | `fix_x` | `bool or None` | `True` (dc*) | dc* only | Freeze \(x_i\) after the first solve (UBCM/SCM/WCM) | **True** is robust & fast; set `False` to fully re‑fit every outer loop |
 
-### Advanced (rarely needed)
+## Binary alternative criteria
 
-| Name | Type | Default | Meaning |
-|---|---|---:|---|
-| `theta` | `float` | `0.0` | Leiden refinement temperature for stochastic tie-breaking. Keep 0.0 unless you know you need it. |
-| `gamma` | `float` | `0.0` | Leiden boundary/cut filter. Keep 0.0 unless you know you need it. |
+The alternative binary criteria are direct pipelines and are not selected by
+an argument of `detect`:
 
----
+```python
+from domino.bic_minimization import (
+    iterative_leiden_conjugate_SBM,
+    iterative_leiden_conjugate_dcSBM,
+    iterative_leiden_jeffreys_SBM,
+    iterative_leiden_jeffreys_dcSBM,
+    iterative_leiden_ibic_SBM,
+    iterative_leiden_ibic_dcSBM,
+)
+```
+
+The conjugate-prior signatures are:
+
+```python
+iterative_leiden_conjugate_SBM(
+    G,
+    A,
+    *,
+    initial_partition="modularity",
+    max_outer=1,
+    do_macro_merge=False,
+    random_state=None,
+    verbose=False,
+)
+
+iterative_leiden_conjugate_dcSBM(
+    G,
+    A,
+    *,
+    initial_partition="modularity",
+    max_outer=1,
+    do_macro_merge=False,
+    random_state=None,
+    verbose=False,
+)
+```
+
+They return `(Partition, score)`, where `score` is minus twice the log marginal
+likelihood and lower is better for a fixed criterion and hyperparameter choice.
+Absolute scores should not be compared across criteria. The integrated dcSBM
+block affinities receive independent Gamma(1, 1) priors. The node fitnesses are
+quenched at their UBCM values.
+
+IBIC is retained for experimental reproduction only. It overestimates the
+number of communities on the G10 benchmark and is not recommended for
+community detection.
 
 ## `process_graph(...)`
 
@@ -180,10 +223,8 @@ process_graph(
 - **Degree correction (`degree_corrected=True`)**
   - Adds node factors \(x_i\) and block affinities \(\chi_{rs}\).  
   - Defaults to **freezing** \(x_i\) after an initial UBCM/SCM/WCM solve (`fix_x=True`), then iteratively updating only \(\chi_{rs}\) between Leiden passes.
-- **Leiden knobs (advanced)**
-  - `theta` and `gamma` default to `0.0`. Keep them at `0.0` unless you know you need them.
 - **Outer iterations**
-  - `max_outer` bounds the number of *Leiden pass ↔ parameter updates* cycles. 5–10 is a sensible band.
+  - `max_outer` bounds the number of *Leiden pass ↔ parameter updates* cycles. The recommended default is `1`.
 - **Target K**
   - `target_K` greedily merges communities (using the model’s BIC) until **exactly K** remain—useful when you need a fixed granularity.
 
@@ -231,7 +272,7 @@ part_dc, bic_dc = detect_communities(
     mode="binary",
     degree_corrected=True,
     fix_x=True,           # recommended default
-    max_outer=5
+    max_outer=1
 )
 ```
 
