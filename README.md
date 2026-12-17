@@ -122,6 +122,8 @@ print("K:", len(part), "BIC:", bic)
 
 ## Documentation
 
+Software developed by [Mattia Marzi](https://mattiamarzi.github.io/).
+
 - Usage notes: `docs/usage.md`
 - Mathematical details: `docs/math.md`
 - API quick reference: `docs/api_quick_reference.md`
